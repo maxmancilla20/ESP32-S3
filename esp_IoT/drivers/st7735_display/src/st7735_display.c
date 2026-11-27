@@ -263,7 +263,8 @@ static void lcd_draw_leaf_bitmap(int x, int y)
     }
 }
 
-static void lcd_draw_actuator_icons(int x, int y)
+static void lcd_draw_actuator_icons(int x, int y, bool pump_on,
+                                    bool pump_locked)
 {
     const uint16_t fan_palette[16] = {
         0, 0, lcd_rgb565(75, 90, 105), lcd_rgb565(110, 125, 140),
@@ -274,13 +275,17 @@ static void lcd_draw_actuator_icons(int x, int y)
         lcd_rgb565(90, 195, 220), lcd_rgb565(80, 105, 125),
         lcd_rgb565(55, 125, 175), lcd_rgb565(235, 240, 245),
     };
+    const uint16_t sprinkler_water = pump_locked
+                                  ? lcd_rgb565(245, 75, 75)
+                                  : pump_on ? lcd_rgb565(80, 190, 255)
+                                            : lcd_rgb565(100, 120, 135);
     const uint16_t sprinkler_palette[16] = {
-        0, lcd_rgb565(80, 150, 220), lcd_rgb565(100, 120, 135),
+        0, sprinkler_water, lcd_rgb565(100, 120, 135),
         lcd_rgb565(90, 145, 75), lcd_rgb565(165, 180, 185),
-        lcd_rgb565(135, 155, 170), lcd_rgb565(90, 165, 230),
-        lcd_rgb565(55, 125, 190), lcd_rgb565(115, 185, 245),
-        lcd_rgb565(155, 210, 250), lcd_rgb565(220, 230, 235),
-        lcd_rgb565(115, 140, 155), lcd_rgb565(55, 155, 235),
+        lcd_rgb565(135, 155, 170), sprinkler_water,
+        sprinkler_water, sprinkler_water, sprinkler_water,
+        lcd_rgb565(220, 230, 235), lcd_rgb565(115, 140, 155),
+        sprinkler_water,
         lcd_rgb565(175, 205, 220), lcd_rgb565(65, 115, 165),
         lcd_rgb565(235, 245, 250),
     };
@@ -483,7 +488,8 @@ esp_err_t st7735_display_fill_color(uint8_t red, uint8_t green, uint8_t blue)
 esp_err_t st7735_display_show_readings(bool dht_valid, float temperature_c,
                                        float humidity, bool soil_valid,
                                        int soil_adc_raw, bool light_valid,
-                                       int light_lux)
+                                       int light_adc_raw, int light_lux,
+                                       bool pump_on, bool pump_locked)
 {
     const uint16_t background = lcd_rgb565(7, 18, 35);
     const uint16_t card = lcd_rgb565(17, 35, 56);
@@ -503,7 +509,7 @@ esp_err_t st7735_display_show_readings(bool dht_valid, float temperature_c,
                          mqtt_connected ? lcd_rgb565(55, 210, 65)
                                         : lcd_rgb565(255, 80, 80));
     lcd_draw_mqtt_status(125, 3, mqtt_connected);
-    lcd_draw_actuator_icons(68, 14);
+    lcd_draw_actuator_icons(68, 14, pump_on, pump_locked);
 
     lcd_fill_rect(5, 31, 118, 29, card);
     lcd_draw_text(10, 33, "TEMP", muted, 1);
@@ -543,9 +549,9 @@ esp_err_t st7735_display_show_readings(bool dht_valid, float temperature_c,
     lcd_draw_soil_drop(101, 97);
 
     lcd_fill_rect(5, 127, 118, 29, card);
-    lcd_draw_text(10, 129, "LUX", muted, 1);
+    lcd_draw_text(10, 129, "LIGHT ADC", muted, 1);
     if (light_valid) {
-        snprintf(value, sizeof(value), "%d", light_lux);
+        snprintf(value, sizeof(value), "%d", light_adc_raw);
     } else {
         snprintf(value, sizeof(value), "ERR");
     }
