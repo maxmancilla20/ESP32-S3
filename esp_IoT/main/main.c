@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_log.h"
@@ -12,20 +13,64 @@
 #include "st7735_display.h"
 #include "dht.h"
 
+#define SENSOR_TASK_PERIOD_MS 500
+#define DHT_TASK_PERIOD_MS 2000
+/* Both tasks render the dashboard (localtime_r, printf); size in bytes. */
+#define TASK_STACK_BYTES 4096
 #define LIGHT_SAMPLE_COUNT 8
-#define LIGHT_TASK_PERIOD_MS 500
 #define SOIL_SAMPLE_COUNT 8
+/* Sensor values are logged every N sensor periods (10 x 500 ms = 5 s). */
+#define SENSOR_LOG_EVERY_N_PERIODS 10
+
+/* Fan: humidity hysteresis. Single DHT11 read errors are common, so the
+ * reading is only considered lost (and the fan forced off) after several
+ * consecutive failures. */
 #define FAN_ON_HUMIDITY_PERCENT 75.0f
 #define FAN_OFF_HUMIDITY_PERCENT 65.0f
+#define DHT_MAX_CONSECUTIVE_FAILURES 3
+
+/* FC-28 resistive probe (LM393 module, AO output): the ADC value rises as
+ * the soil dries. Provisional values; measure the probe in dry soil and in
+ * saturated soil (see the "Soil sensor" log line) and update them. */
+#define SOIL_ADC_DRY 4095
+#define SOIL_ADC_WET 1500
 #define SOIL_PUMP_ON_PERCENT 35
 #define SOIL_PUMP_OFF_PERCENT 55
-#define PUMP_MAX_RUNTIME_MS 10000
-#define OUTPUT_PWM_FREQUENCY_HZ 20000
-#define OUTPUT_PWM_RESOLUTION LEDC_TIMER_10_BIT
+
+/* Pump: each run is time-limited. If the soil does not reach the OFF
+ * threshold, the pump waits for the water to soak in before retrying. After
+ * too many unsuccessful runs it locks until the BOOT button is pressed or the
+ * soil reaches the OFF threshold. */
 #define PUMP_PWM_DUTY_PERCENT 100
+#define PUMP_MAX_RUNTIME_MS 10000
+#define PUMP_SOAK_TIME_MS (5 * 60 * 1000)
+#define PUMP_MAX_UNSUCCESSFUL_RUNS 3
+
+/* Float switch closes to GND when there is enough water (internal pull-up),
+ * so a disconnected switch reads as low water. Low water is applied
+ * immediately; returning to OK requires several consecutive readings. */
+#define WATER_FLOAT_SUFFICIENT_LEVEL 0
+#define WATER_OK_DEBOUNCE_SAMPLES 4
+
+/* Light output: proportional to the estimated ambient lux. */
 #define LIGHT_LOW_LUX 5000
 #define LIGHT_TARGET_LUX 15000
 #define LIGHT_SUFFICIENT_LUX 20000
+/* Low-pass filter weight of each new lux sample, in percent. */
+#define LIGHT_FILTER_PERCENT 25
+/* Maximum duty change per sensor period. Damps the loop formed when the grow
+ * light shines on its own sensor. */
+#define LIGHT_MAX_STEP_PERCENT 2
+/* Photoperiod [ON, OFF) in local hours; only applied once the clock is set
+ * (e.g. via SNTP). Without a valid clock the light follows the lux only. */
+#define LIGHT_ON_HOUR 6
+#define LIGHT_OFF_HOUR 22
+
+#define OUTPUT_PWM_FREQUENCY_HZ 20000
+#define OUTPUT_PWM_RESOLUTION LEDC_TIMER_10_BIT
+#define FAN_PWM_CHANNEL LEDC_CHANNEL_0
+#define PUMP_PWM_CHANNEL LEDC_CHANNEL_1
+#define LIGHT_PWM_CHANNEL LEDC_CHANNEL_2
 
 static const struct {
     int adc;
@@ -43,16 +88,12 @@ static const struct {
     {170, 20000},
 };
 
-static const char *TAG = "esp32c3_supermini";
-static adc_oneshot_unit_handle_t sensor_adc_handle;
-static adc_channel_t light_adc_channel;
-static adc_channel_t soil_adc_channel;
-static SemaphoreHandle_t readings_mutex;
-static bool pump_is_on;
-static bool pump_timeout_latched;
-static bool fan_is_on;
-static TickType_t pump_started_tick;
-static unsigned int light_log_counter;
+typedef enum {
+    PUMP_IDLE = 0,
+    PUMP_RUNNING,
+    PUMP_SOAKING,
+    PUMP_LOCKED,
+} pump_state_t;
 
 typedef struct {
     bool dht_valid;
@@ -60,14 +101,42 @@ typedef struct {
     float humidity;
     bool soil_valid;
     int soil_adc_raw;
+    int soil_percent;
     bool light_valid;
     int light_adc_raw;
     int light_lux;
+    uint8_t light_percent;
+    bool fan_on;
     bool pump_on;
     bool pump_locked;
+    bool pump_lockout;
+    bool water_low;
 } sensor_readings_t;
 
+static const char *TAG = "esp32c3_supermini";
+static adc_oneshot_unit_handle_t sensor_adc_handle;
+static adc_channel_t light_adc_channel;
+static adc_channel_t soil_adc_channel;
+static SemaphoreHandle_t readings_mutex;
 static sensor_readings_t readings;
+static bool display_ready;
+static esp_err_t last_display_error = ESP_OK;
+
+/* Owned by dht11_task. */
+static bool fan_is_on;
+
+/* Owned by sensor_task. */
+static pump_state_t pump_state = PUMP_IDLE;
+static TickType_t pump_state_tick;
+static unsigned int pump_unsuccessful_runs;
+static bool pump_is_on;
+static bool water_low = true;
+static unsigned int water_ok_samples;
+static bool boot_button_was_pressed;
+static float light_lux_filtered;
+static bool light_filter_ready;
+static uint32_t light_percent;
+static unsigned int sensor_log_counter;
 
 static int light_adc_to_lux(int adc_raw)
 {
@@ -94,9 +163,24 @@ static int light_adc_to_lux(int adc_raw)
     return light_calibration[calibration_count - 1].lux;
 }
 
-static uint32_t output_pwm_duty(void)
+static int soil_adc_to_percent(int adc_raw)
 {
-    return (1U << OUTPUT_PWM_RESOLUTION) - 1U;
+    int percent = (SOIL_ADC_DRY - adc_raw) * 100
+                  / (SOIL_ADC_DRY - SOIL_ADC_WET);
+    if (percent < 0) {
+        return 0;
+    }
+    if (percent > 100) {
+        return 100;
+    }
+    return percent;
+}
+
+/* True once the system clock has been set (e.g. via SNTP). */
+static bool clock_get(struct tm *out)
+{
+    time_t now = time(NULL);
+    return localtime_r(&now, out) != NULL && out->tm_year >= (2024 - 1900);
 }
 
 static uint32_t pwm_duty_for_percent(uint32_t percent)
@@ -104,9 +188,23 @@ static uint32_t pwm_duty_for_percent(uint32_t percent)
     return ((1U << OUTPUT_PWM_RESOLUTION) - 1U) * percent / 100U;
 }
 
+/* Runtime PWM errors are logged instead of rebooting the controller. */
+static esp_err_t pwm_set_percent(ledc_channel_t channel, uint32_t percent)
+{
+    esp_err_t err = ledc_set_duty(LEDC_LOW_SPEED_MODE, channel,
+                                  pwm_duty_for_percent(percent));
+    if (err == ESP_OK) {
+        err = ledc_update_duty(LEDC_LOW_SPEED_MODE, channel);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "PWM channel %d update failed: %s", (int)channel,
+                 esp_err_to_name(err));
+    }
+    return err;
+}
+
 static void configure_pwm_output(gpio_num_t gpio_num, ledc_timer_t timer_num,
-                                 ledc_channel_t channel_num,
-                                 uint32_t initial_duty)
+                                 ledc_channel_t channel_num)
 {
     const ledc_timer_config_t timer_config = {
         .speed_mode = LEDC_LOW_SPEED_MODE,
@@ -123,7 +221,7 @@ static void configure_pwm_output(gpio_num_t gpio_num, ledc_timer_t timer_num,
         .channel = channel_num,
         .intr_type = LEDC_INTR_DISABLE,
         .timer_sel = timer_num,
-        .duty = initial_duty,
+        .duty = 0,
         .hpoint = 0,
     };
     ESP_ERROR_CHECK(ledc_channel_config(&channel_config));
@@ -131,21 +229,29 @@ static void configure_pwm_output(gpio_num_t gpio_num, ledc_timer_t timer_num,
 
 static void outputs_init(void)
 {
-    configure_pwm_output(BOARD_PIN_FAN_PWM, LEDC_TIMER_0, LEDC_CHANNEL_0, 0);
-    configure_pwm_output(BOARD_PIN_PUMP_PWM, LEDC_TIMER_1, LEDC_CHANNEL_1,
-                         0);
-    configure_pwm_output(BOARD_PIN_LIGHT_PWM, LEDC_TIMER_2, LEDC_CHANNEL_2, 0);
+    configure_pwm_output(BOARD_PIN_FAN_PWM, LEDC_TIMER_0, FAN_PWM_CHANNEL);
+    configure_pwm_output(BOARD_PIN_PUMP_PWM, LEDC_TIMER_1, PUMP_PWM_CHANNEL);
+    configure_pwm_output(BOARD_PIN_LIGHT_PWM, LEDC_TIMER_2, LIGHT_PWM_CHANNEL);
 
-    const gpio_config_t water_float_config = {
-        .pin_bit_mask = 1ULL << BOARD_PIN_WATER_FLOAT,
+    const gpio_config_t input_config = {
+        .pin_bit_mask = (1ULL << BOARD_PIN_WATER_FLOAT)
+                        | (1ULL << BOARD_PIN_BOOT_BUTTON),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&water_float_config));
-    ESP_LOGI(TAG, "Fan hysteresis ready (%d%% on, %d%% off); pump and calibrated light automation ready",
-             (int)FAN_ON_HUMIDITY_PERCENT, (int)FAN_OFF_HUMIDITY_PERCENT);
+    ESP_ERROR_CHECK(gpio_config(&input_config));
+    water_low = gpio_get_level(BOARD_PIN_WATER_FLOAT)
+                != WATER_FLOAT_SUFFICIENT_LEVEL;
+
+    ESP_LOGI(TAG, "Fan hysteresis %d%%/%d%%, pump %d%%/%d%% (max %d ms, "
+             "soak %d s, lock after %d runs), light %d-%d lux, %02d-%02d h",
+             (int)FAN_ON_HUMIDITY_PERCENT, (int)FAN_OFF_HUMIDITY_PERCENT,
+             SOIL_PUMP_ON_PERCENT, SOIL_PUMP_OFF_PERCENT, PUMP_MAX_RUNTIME_MS,
+             PUMP_SOAK_TIME_MS / 1000, PUMP_MAX_UNSUCCESSFUL_RUNS,
+             LIGHT_LOW_LUX, LIGHT_SUFFICIENT_LUX, LIGHT_ON_HOUR,
+             LIGHT_OFF_HOUR);
 }
 
 static void fan_update(float humidity, bool humidity_valid)
@@ -159,80 +265,132 @@ static void fan_update(float humidity, bool humidity_valid)
         next_state = false;
     }
 
-    if (next_state != fan_is_on) {
-        uint32_t duty = next_state ? output_pwm_duty() : 0;
-        ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0,
-                                      duty));
-        ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE,
-                                         LEDC_CHANNEL_0));
+    if (next_state != fan_is_on
+        && pwm_set_percent(FAN_PWM_CHANNEL, next_state ? 100 : 0) == ESP_OK) {
         fan_is_on = next_state;
-        ESP_LOGI(TAG, "Fan %s (humidity %.1f%%)",
-                 fan_is_on ? "ON" : "OFF", (double)humidity);
+        ESP_LOGI(TAG, "Fan %s (humidity %.1f%%%s)",
+                 fan_is_on ? "ON" : "OFF", (double)humidity,
+                 humidity_valid ? "" : ", DHT11 lost");
     }
 }
 
-static int soil_adc_to_percent(int adc_raw)
+static void water_level_update(void)
 {
-    if (adc_raw < 0) {
-        adc_raw = 0;
-    } else if (adc_raw > 4095) {
-        adc_raw = 4095;
+    bool reading_low = gpio_get_level(BOARD_PIN_WATER_FLOAT)
+                       != WATER_FLOAT_SUFFICIENT_LEVEL;
+    if (reading_low) {
+        water_ok_samples = 0;
+        if (!water_low) {
+            water_low = true;
+            ESP_LOGW(TAG, "Water level LOW: pump blocked");
+        }
+    } else if (water_low
+               && ++water_ok_samples >= WATER_OK_DEBOUNCE_SAMPLES) {
+        water_low = false;
+        water_ok_samples = 0;
+        ESP_LOGI(TAG, "Water level OK");
     }
-    return adc_raw * 100 / 4095;
 }
 
-static void pump_pwm_set(bool enabled)
+static bool boot_button_pressed(void)
 {
-    uint32_t duty = enabled ? pwm_duty_for_percent(PUMP_PWM_DUTY_PERCENT) : 0;
-    ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, duty));
-    ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1));
-    pump_is_on = enabled;
+    bool pressed = gpio_get_level(BOARD_PIN_BOOT_BUTTON) == 0;
+    bool new_press = pressed && !boot_button_was_pressed;
+    boot_button_was_pressed = pressed;
+    return new_press;
 }
 
-static void pump_control_update(bool soil_valid, int soil_adc_raw,
-                                bool water_sufficient)
+static void pump_set(bool enabled)
 {
-    if (!water_sufficient) {
-        pump_pwm_set(false);
-        return;
+    if (pwm_set_percent(PUMP_PWM_CHANNEL,
+                        enabled ? PUMP_PWM_DUTY_PERCENT : 0) == ESP_OK) {
+        pump_is_on = enabled;
     }
-    if (!soil_valid) {
-        pump_pwm_set(false);
-        pump_timeout_latched = true;
-        return;
+}
+
+static void pump_enter(pump_state_t state)
+{
+    pump_state = state;
+    pump_state_tick = xTaskGetTickCount();
+}
+
+static void pump_control_update(bool soil_valid, int soil_percent,
+                                bool unlock_requested)
+{
+    bool soil_wet = soil_valid && soil_percent >= SOIL_PUMP_OFF_PERCENT;
+
+    if (pump_state == PUMP_LOCKED) {
+        if (!unlock_requested && !soil_wet) {
+            return;
+        }
+        ESP_LOGI(TAG, "Pump lock cleared (%s)",
+                 unlock_requested ? "BOOT button" : "soil wet");
+        pump_unsuccessful_runs = 0;
+        pump_enter(PUMP_IDLE);
     }
 
-    int soil_percent = soil_adc_to_percent(soil_adc_raw);
-    if (pump_timeout_latched) {
-        if (soil_percent >= SOIL_PUMP_OFF_PERCENT) {
-            pump_timeout_latched = false;
+    /* Interlocks: stop immediately and wait a soak period before retrying,
+     * without counting it as an unsuccessful run. */
+    if (water_low || !soil_valid) {
+        if (pump_state == PUMP_RUNNING) {
+            pump_set(false);
+            pump_enter(PUMP_SOAKING);
+            ESP_LOGW(TAG, "Pump stopped: %s",
+                     water_low ? "low water" : "soil sensor error");
         }
         return;
     }
 
-    if (pump_is_on) {
-        TickType_t elapsed = xTaskGetTickCount() - pump_started_tick;
-        if (soil_percent >= SOIL_PUMP_OFF_PERCENT
-            || elapsed >= pdMS_TO_TICKS(PUMP_MAX_RUNTIME_MS)) {
-            pump_pwm_set(false);
-            if (elapsed >= pdMS_TO_TICKS(PUMP_MAX_RUNTIME_MS)) {
-                pump_timeout_latched = true;
-                ESP_LOGW(TAG, "Pump stopped at maximum run time");
+    TickType_t elapsed = xTaskGetTickCount() - pump_state_tick;
+    switch (pump_state) {
+    case PUMP_IDLE:
+        if (soil_percent < SOIL_PUMP_ON_PERCENT) {
+            pump_enter(PUMP_RUNNING);
+            pump_set(true);
+            ESP_LOGI(TAG, "Pump ON (soil %d%%)", soil_percent);
+        }
+        break;
+    case PUMP_RUNNING:
+        if (soil_wet) {
+            pump_set(false);
+            pump_unsuccessful_runs = 0;
+            pump_enter(PUMP_IDLE);
+            ESP_LOGI(TAG, "Pump OFF (soil %d%%)", soil_percent);
+        } else if (elapsed >= pdMS_TO_TICKS(PUMP_MAX_RUNTIME_MS)) {
+            pump_set(false);
+            if (++pump_unsuccessful_runs >= PUMP_MAX_UNSUCCESSFUL_RUNS) {
+                pump_enter(PUMP_LOCKED);
+                ESP_LOGW(TAG, "Pump LOCKED after %u runs without reaching "
+                         "%d%%; press BOOT to unlock",
+                         pump_unsuccessful_runs, SOIL_PUMP_OFF_PERCENT);
+            } else {
+                pump_enter(PUMP_SOAKING);
+                ESP_LOGW(TAG, "Pump max run time reached (run %u/%d), "
+                         "soaking %d s", pump_unsuccessful_runs,
+                         PUMP_MAX_UNSUCCESSFUL_RUNS, PUMP_SOAK_TIME_MS / 1000);
             }
         }
-    } else if (soil_percent < SOIL_PUMP_ON_PERCENT) {
-        pump_started_tick = xTaskGetTickCount();
-        pump_pwm_set(true);
+        break;
+    case PUMP_SOAKING:
+        if (soil_wet) {
+            pump_unsuccessful_runs = 0;
+            pump_enter(PUMP_IDLE);
+        } else if (elapsed >= pdMS_TO_TICKS(PUMP_SOAK_TIME_MS)) {
+            pump_enter(PUMP_IDLE);
+        }
+        break;
+    case PUMP_LOCKED:
+        break;
     }
 }
 
-static uint32_t light_pwm_duty_for_lux(int lux)
+static uint32_t light_percent_for_lux(int lux)
 {
     if (lux <= LIGHT_LOW_LUX) {
-        return pwm_duty_for_percent(100);
+        return 100U;
     }
     if (lux >= LIGHT_SUFFICIENT_LUX) {
-        return 0;
+        return 0U;
     }
 
     uint32_t target_duty_percent =
@@ -249,144 +407,228 @@ static uint32_t light_pwm_duty_for_lux(int lux)
             * (LIGHT_SUFFICIENT_LUX - lux)
             / (LIGHT_SUFFICIENT_LUX - LIGHT_TARGET_LUX);
     }
-    return pwm_duty_for_percent(duty_percent);
+    return duty_percent;
+}
+
+static int light_filter_lux(int lux)
+{
+    if (!light_filter_ready) {
+        light_lux_filtered = (float)lux;
+        light_filter_ready = true;
+    } else {
+        light_lux_filtered += ((float)lux - light_lux_filtered)
+                              * LIGHT_FILTER_PERCENT / 100.0f;
+    }
+    return (int)(light_lux_filtered + 0.5f);
+}
+
+static bool light_in_dark_period(void)
+{
+    struct tm now;
+    if (!clock_get(&now)) {
+        return false;
+    }
+    return now.tm_hour < LIGHT_ON_HOUR || now.tm_hour >= LIGHT_OFF_HOUR;
 }
 
 static void light_output_update(bool light_valid, int light_lux)
 {
-    uint32_t duty = light_valid
-                  ? light_pwm_duty_for_lux(light_lux) : 0;
-    ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2, duty));
-    ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_2));
+    uint32_t target = 0;
+    if (light_valid && !light_in_dark_period()) {
+        target = light_percent_for_lux(light_lux);
+    }
+
+    uint32_t next = light_percent;
+    if (target > next) {
+        next = target - next > LIGHT_MAX_STEP_PERCENT
+             ? next + LIGHT_MAX_STEP_PERCENT : target;
+    } else if (target < next) {
+        next = next - target > LIGHT_MAX_STEP_PERCENT
+             ? next - LIGHT_MAX_STEP_PERCENT : target;
+    }
+    if (next != light_percent
+        && pwm_set_percent(LIGHT_PWM_CHANNEL, next) == ESP_OK) {
+        light_percent = next;
+    }
+}
+
+/* Must be called with readings_mutex held. */
+static void display_refresh_locked(void)
+{
+    if (!display_ready) {
+        return;
+    }
+
+    st7735_dashboard_t dashboard = {
+        .dht_valid = readings.dht_valid,
+        .temperature_c = readings.temperature_c,
+        .humidity = readings.humidity,
+        .soil_valid = readings.soil_valid,
+        .soil_percent = readings.soil_percent,
+        .light_valid = readings.light_valid,
+        .light_lux = readings.light_lux,
+        .fan_on = readings.fan_on,
+        .light_percent = readings.light_percent,
+        .pump_on = readings.pump_on,
+        .pump_locked = readings.pump_locked,
+        .water_level = readings.water_low ? ST7735_WATER_LEVEL_LOW
+                                          : ST7735_WATER_LEVEL_OK,
+        /* WiFi is not implemented yet. */
+        .wifi_connected = false,
+        .status_level = ST7735_STATUS_OK,
+        .status_text = "SISTEMA OK",
+    };
+    dashboard.clock_valid = clock_get(&dashboard.clock);
+
+    if (readings.water_low) {
+        dashboard.status_level = ST7735_STATUS_ALARM;
+        dashboard.status_text = "NIVEL DE AGUA BAJO";
+    } else if (!readings.soil_valid) {
+        dashboard.status_level = ST7735_STATUS_WARNING;
+        dashboard.status_text = "ERROR SENSOR SUELO";
+    } else if (readings.pump_lockout) {
+        dashboard.status_level = ST7735_STATUS_ALARM;
+        dashboard.status_text = "BOMBA BLOQUEADA";
+    } else if (!readings.dht_valid) {
+        dashboard.status_level = ST7735_STATUS_WARNING;
+        dashboard.status_text = "ERROR SENSOR DHT11";
+    } else if (!readings.light_valid) {
+        dashboard.status_level = ST7735_STATUS_WARNING;
+        dashboard.status_text = "ERROR SENSOR LUZ";
+    }
+
+    /* A display failure must not stop the greenhouse control; log only when
+     * the error state changes to avoid flooding the console. */
+    esp_err_t err = st7735_display_show_dashboard(&dashboard);
+    if (err != last_display_error) {
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Display update failed: %s", esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "Display update recovered");
+        }
+        last_display_error = err;
+    }
 }
 
 static void dht11_task(void *arg)
 {
+    /* Invalid until the first successful read. */
+    unsigned int failures = DHT_MAX_CONSECUTIVE_FAILURES;
+    float humidity = 0.0f;
+    float temperature_c = 0.0f;
+
     while (1) {
-        float humidity = 0.0f;
-        float temperature_c = 0.0f;
+        float sample_humidity = 0.0f;
+        float sample_temperature_c = 0.0f;
         esp_err_t result = dht_read_float_data(DHT_TYPE_DHT11, BOARD_PIN_DHT11,
-                                               &humidity, &temperature_c);
-        fan_update(humidity, result == ESP_OK);
+                                               &sample_humidity,
+                                               &sample_temperature_c);
         if (result == ESP_OK) {
+            failures = 0;
+            humidity = sample_humidity;
+            temperature_c = sample_temperature_c;
             ESP_LOGI(TAG, "DHT11: %.1f C, %.1f %%", (double)temperature_c,
                      (double)humidity);
-            ESP_ERROR_CHECK(xSemaphoreTake(readings_mutex, portMAX_DELAY) == pdTRUE
-                                ? ESP_OK : ESP_FAIL);
-            readings.dht_valid = true;
-            readings.temperature_c = temperature_c;
-            readings.humidity = humidity;
-            esp_err_t display_result = st7735_display_show_readings(
-                readings.dht_valid, readings.temperature_c, readings.humidity,
-                readings.soil_valid, readings.soil_adc_raw,
-                readings.light_valid, readings.light_adc_raw,
-                readings.light_lux,
-                readings.pump_on, readings.pump_locked);
-            xSemaphoreGive(readings_mutex);
-            ESP_ERROR_CHECK(display_result);
         } else {
-            ESP_LOGE(TAG, "DHT11 read failed: %s", esp_err_to_name(result));
-            ESP_ERROR_CHECK(xSemaphoreTake(readings_mutex, portMAX_DELAY) == pdTRUE
-                                ? ESP_OK : ESP_FAIL);
-            readings.dht_valid = false;
-            esp_err_t display_result = st7735_display_show_readings(
-                readings.dht_valid, readings.temperature_c, readings.humidity,
-                readings.soil_valid, readings.soil_adc_raw,
-                readings.light_valid, readings.light_adc_raw,
-                readings.light_lux,
-                readings.pump_on, readings.pump_locked);
-            xSemaphoreGive(readings_mutex);
-            ESP_ERROR_CHECK(display_result);
+            if (failures < DHT_MAX_CONSECUTIVE_FAILURES) {
+                ++failures;
+            }
+            ESP_LOGW(TAG, "DHT11 read failed: %s (%u/%d)",
+                     esp_err_to_name(result), failures,
+                     DHT_MAX_CONSECUTIVE_FAILURES);
         }
-        vTaskDelay(pdMS_TO_TICKS(2000));
+
+        bool dht_valid = failures < DHT_MAX_CONSECUTIVE_FAILURES;
+        fan_update(humidity, dht_valid);
+
+        xSemaphoreTake(readings_mutex, portMAX_DELAY);
+        readings.dht_valid = dht_valid;
+        readings.temperature_c = temperature_c;
+        readings.humidity = humidity;
+        readings.fan_on = fan_is_on;
+        display_refresh_locked();
+        xSemaphoreGive(readings_mutex);
+
+        vTaskDelay(pdMS_TO_TICKS(DHT_TASK_PERIOD_MS));
     }
+}
+
+static esp_err_t adc_read_average(adc_channel_t channel, int sample_count,
+                                  int *average)
+{
+    int sum = 0;
+    for (int i = 0; i < sample_count; ++i) {
+        int sample = 0;
+        esp_err_t err = adc_oneshot_read(sensor_adc_handle, channel, &sample);
+        if (err != ESP_OK) {
+            return err;
+        }
+        sum += sample;
+    }
+    *average = (sum + sample_count / 2) / sample_count;
+    return ESP_OK;
 }
 
 static void sensor_task(void *arg)
 {
     TickType_t last_wake_time = xTaskGetTickCount();
     while (1) {
-        int raw_sum = 0;
-        esp_err_t light_result = ESP_OK;
-        for (int i = 0; i < LIGHT_SAMPLE_COUNT; ++i) {
-            int sample = 0;
-            light_result = adc_oneshot_read(sensor_adc_handle, light_adc_channel,
-                                            &sample);
-            if (light_result != ESP_OK) {
-                break;
-            }
-            raw_sum += sample;
-        }
-
-        int soil_raw_sum = 0;
-        esp_err_t soil_result = ESP_OK;
-        for (int i = 0; i < SOIL_SAMPLE_COUNT; ++i) {
-            int sample = 0;
-            soil_result = adc_oneshot_read(sensor_adc_handle, soil_adc_channel,
-                                           &sample);
-            if (soil_result != ESP_OK) {
-                break;
-            }
-            soil_raw_sum += sample;
-        }
-
-        bool soil_valid = soil_result == ESP_OK;
-        int soil_adc_raw = 0;
-        if (soil_valid) {
-            soil_adc_raw = (soil_raw_sum + SOIL_SAMPLE_COUNT / 2)
-                           / SOIL_SAMPLE_COUNT;
-        }
-        bool water_sufficient = gpio_get_level(BOARD_PIN_WATER_FLOAT) == 0;
-        pump_control_update(soil_valid, soil_adc_raw, water_sufficient);
-
         int light_raw = 0;
-        int light_lux = 0;
-        if (light_result == ESP_OK) {
-            light_raw = (raw_sum + LIGHT_SAMPLE_COUNT / 2) / LIGHT_SAMPLE_COUNT;
-            light_lux = light_adc_to_lux(light_raw);
-            light_output_update(true, light_lux);
-            if (++light_log_counter >= 10) {
-                ESP_LOGI(TAG, "Light sensor: ADC=%d, estimated=%d lux%s",
-                         light_raw, light_lux,
-                         " (approximate calibration)");
-                light_log_counter = 0;
-            }
-        } else {
-            light_output_update(false, 0);
-        }
+        esp_err_t light_result = adc_read_average(light_adc_channel,
+                                                  LIGHT_SAMPLE_COUNT,
+                                                  &light_raw);
+        int soil_raw = 0;
+        esp_err_t soil_result = adc_read_average(soil_adc_channel,
+                                                 SOIL_SAMPLE_COUNT, &soil_raw);
+        bool light_valid = light_result == ESP_OK;
+        bool soil_valid = soil_result == ESP_OK;
+        int soil_percent = soil_valid ? soil_adc_to_percent(soil_raw) : 0;
 
-        ESP_ERROR_CHECK(xSemaphoreTake(readings_mutex, portMAX_DELAY) == pdTRUE
-                            ? ESP_OK : ESP_FAIL);
-        if (light_result == ESP_OK) {
-            readings.light_valid = true;
-            readings.light_adc_raw = light_raw;
-            readings.light_lux = light_lux;
-        } else {
-            readings.light_valid = false;
+        water_level_update();
+        pump_control_update(soil_valid, soil_percent, boot_button_pressed());
+
+        int light_lux = 0;
+        if (light_valid) {
+            light_lux = light_filter_lux(light_adc_to_lux(light_raw));
+        }
+        light_output_update(light_valid, light_lux);
+
+        if (!light_valid) {
             ESP_LOGE(TAG, "Light sensor ADC read failed: %s",
                      esp_err_to_name(light_result));
         }
-        if (soil_valid) {
-            readings.soil_valid = true;
-            readings.soil_adc_raw = soil_adc_raw;
-            //ESP_LOGI(TAG, "Soil sensor ADC raw: %d", readings.soil_adc_raw);
-        } else {
-            readings.soil_valid = false;
+        if (!soil_valid) {
             ESP_LOGE(TAG, "Soil sensor ADC read failed: %s",
                      esp_err_to_name(soil_result));
         }
-        readings.pump_on = pump_is_on;
-        readings.pump_locked = !water_sufficient || pump_timeout_latched;
-        esp_err_t display_result = st7735_display_show_readings(
-            readings.dht_valid, readings.temperature_c, readings.humidity,
-            readings.soil_valid, readings.soil_adc_raw,
-            readings.light_valid, readings.light_adc_raw,
-            readings.light_lux,
-            readings.pump_on, readings.pump_locked);
-        xSemaphoreGive(readings_mutex);
-        ESP_ERROR_CHECK(display_result);
+        if (++sensor_log_counter >= SENSOR_LOG_EVERY_N_PERIODS) {
+            sensor_log_counter = 0;
+            ESP_LOGI(TAG, "Light sensor: ADC=%d, ~%d lux, output %u%%",
+                     light_raw, light_lux, (unsigned int)light_percent);
+            ESP_LOGI(TAG, "Soil sensor: ADC=%d (dry=%d, wet=%d) -> %d%%",
+                     soil_raw, SOIL_ADC_DRY, SOIL_ADC_WET, soil_percent);
+        }
 
-        vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(LIGHT_TASK_PERIOD_MS));
+        xSemaphoreTake(readings_mutex, portMAX_DELAY);
+        readings.light_valid = light_valid;
+        if (light_valid) {
+            readings.light_adc_raw = light_raw;
+            readings.light_lux = light_lux;
+        }
+        readings.soil_valid = soil_valid;
+        if (soil_valid) {
+            readings.soil_adc_raw = soil_raw;
+            readings.soil_percent = soil_percent;
+        }
+        readings.light_percent = (uint8_t)light_percent;
+        readings.pump_on = pump_is_on;
+        readings.water_low = water_low;
+        readings.pump_lockout = pump_state == PUMP_LOCKED;
+        readings.pump_locked = water_low || pump_state == PUMP_LOCKED;
+        display_refresh_locked();
+        xSemaphoreGive(readings_mutex);
+
+        vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(SENSOR_TASK_PERIOD_MS));
     }
 }
 
@@ -425,18 +667,27 @@ static void sensor_adc_init(void)
 void app_main(void)
 {
     outputs_init();
-    ESP_ERROR_CHECK(st7735_display_init());
     readings_mutex = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(readings_mutex != NULL ? ESP_OK : ESP_ERR_NO_MEM);
+    readings.water_low = water_low;
+    readings.pump_locked = water_low;
+
+    /* The greenhouse control keeps running even without a display. */
+    esp_err_t display_result = st7735_display_init();
+    display_ready = display_result == ESP_OK;
+    if (!display_ready) {
+        ESP_LOGE(TAG, "Display init failed (%s); continuing without display",
+                 esp_err_to_name(display_result));
+    }
     sensor_adc_init();
 
     BaseType_t task_created = xTaskCreate(dht11_task, "dht11",
-                                          configMINIMAL_STACK_SIZE * 20,
+                                          TASK_STACK_BYTES,
                                           NULL, 5, NULL);
     ESP_ERROR_CHECK(task_created == pdPASS ? ESP_OK : ESP_FAIL);
 
     task_created = xTaskCreate(sensor_task, "sensors",
-                               configMINIMAL_STACK_SIZE * 4,
+                               TASK_STACK_BYTES,
                                NULL, 5, NULL);
     ESP_ERROR_CHECK(task_created == pdPASS ? ESP_OK : ESP_FAIL);
 }
