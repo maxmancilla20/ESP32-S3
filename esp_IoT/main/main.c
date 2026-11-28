@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_adc/adc_oneshot.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -17,7 +18,10 @@
 #define DHT_TASK_PERIOD_MS 2000
 /* Both tasks render the dashboard (localtime_r, printf); size in bytes. */
 #define TASK_STACK_BYTES 4096
-#define LIGHT_SAMPLE_COUNT 8
+/* Light samples are spread over 20 ms (two mains cycles at 100 Hz, 2.4 at
+ * 120 Hz) so that lamp flicker averages out instead of adding noise. */
+#define LIGHT_SAMPLE_COUNT 20
+#define LIGHT_SAMPLE_INTERVAL_US 1000
 #define SOIL_SAMPLE_COUNT 8
 /* Sensor values are logged every N sensor periods (10 x 500 ms = 5 s). */
 #define SENSOR_LOG_EVERY_N_PERIODS 10
@@ -52,15 +56,23 @@
 #define WATER_FLOAT_SUFFICIENT_LEVEL 0
 #define WATER_OK_DEBOUNCE_SAMPLES 4
 
-/* Light output: proportional to the estimated ambient lux. */
+/* Light output: linear in the estimated ambient lux, 100% at or below
+ * LIGHT_LOW_LUX down to 0% at or above LIGHT_SUFFICIENT_LUX. Keep
+ * LIGHT_SUFFICIENT_LUX within the calibration table so it can be reached. */
 #define LIGHT_LOW_LUX 5000
-#define LIGHT_TARGET_LUX 15000
-#define LIGHT_SUFFICIENT_LUX 20000
-/* Low-pass filter weight of each new lux sample, in percent. */
+#define LIGHT_SUFFICIENT_LUX 30000
+/* Below LIGHT_MIN_DUTY_PERCENT the light switches fully off ("enough light")
+ * and only turns back on once the computed duty reaches
+ * LIGHT_RESTART_DUTY_PERCENT. The hysteresis keeps sensor noise near the top
+ * of the range from holding the lamp at a low duty. */
+#define LIGHT_MIN_DUTY_PERCENT 15
+#define LIGHT_RESTART_DUTY_PERCENT 25
+/* Low-pass filter weight of each new light ADC sample, in percent. Filtering
+ * the ADC (not the lux) keeps the over-range clamp from biasing the result. */
 #define LIGHT_FILTER_PERCENT 25
-/* Maximum duty change per sensor period. Damps the loop formed when the grow
- * light shines on its own sensor. */
-#define LIGHT_MAX_STEP_PERCENT 2
+/* Maximum duty change per sensor period (0-100% in 10 s). Damps the loop
+ * formed when the grow light shines on its own sensor. */
+#define LIGHT_MAX_STEP_PERCENT 5
 /* Photoperiod [ON, OFF) in local hours; only applied once the clock is set
  * (e.g. via SNTP). Without a valid clock the light follows the lux only. */
 #define LIGHT_ON_HOUR 6
@@ -86,7 +98,15 @@ static const struct {
     {300, 5000},
     {215, 15000},
     {170, 20000},
+    /* Extrapolated with the LDR power law of the previous segment; replace
+     * with the ADC logged when a lux meter reads 30,000 lux. */
+    {122, 30000},
 };
+#define LIGHT_CALIBRATION_COUNT \
+    (sizeof(light_calibration) / sizeof(light_calibration[0]))
+/* Readings at or below this ADC value are beyond the calibrated range. */
+#define LIGHT_ADC_OVER_RANGE light_calibration[LIGHT_CALIBRATION_COUNT - 1].adc
+#define LIGHT_MAX_LUX light_calibration[LIGHT_CALIBRATION_COUNT - 1].lux
 
 typedef enum {
     PUMP_IDLE = 0,
@@ -105,6 +125,8 @@ typedef struct {
     bool light_valid;
     int light_adc_raw;
     int light_lux;
+    bool light_over_range;
+    bool light_enough;
     uint8_t light_percent;
     bool fan_on;
     bool pump_on;
@@ -133,23 +155,22 @@ static bool pump_is_on;
 static bool water_low = true;
 static unsigned int water_ok_samples;
 static bool boot_button_was_pressed;
-static float light_lux_filtered;
+static float light_adc_filtered;
 static bool light_filter_ready;
+static bool light_enough;
 static uint32_t light_percent;
 static unsigned int sensor_log_counter;
 
 static int light_adc_to_lux(int adc_raw)
 {
-    const size_t calibration_count =
-        sizeof(light_calibration) / sizeof(light_calibration[0]);
     if (adc_raw >= light_calibration[0].adc) {
         return light_calibration[0].lux;
     }
-    if (adc_raw <= light_calibration[calibration_count - 1].adc) {
-        return light_calibration[calibration_count - 1].lux;
+    if (adc_raw <= LIGHT_ADC_OVER_RANGE) {
+        return LIGHT_MAX_LUX;
     }
 
-    for (size_t i = 0; i + 1 < calibration_count; ++i) {
+    for (size_t i = 0; i + 1 < LIGHT_CALIBRATION_COUNT; ++i) {
         if (adc_raw <= light_calibration[i].adc
             && adc_raw >= light_calibration[i + 1].adc) {
             float lux = light_calibration[i].lux
@@ -160,7 +181,7 @@ static int light_adc_to_lux(int adc_raw)
             return (int)(lux + 0.5f);
         }
     }
-    return light_calibration[calibration_count - 1].lux;
+    return LIGHT_MAX_LUX;
 }
 
 static int soil_adc_to_percent(int adc_raw)
@@ -393,33 +414,20 @@ static uint32_t light_percent_for_lux(int lux)
         return 0U;
     }
 
-    uint32_t target_duty_percent =
-        (LIGHT_SUFFICIENT_LUX - LIGHT_TARGET_LUX) * 100U
-        / (LIGHT_SUFFICIENT_LUX - LIGHT_LOW_LUX);
-    uint32_t duty_percent;
-    if (lux <= LIGHT_TARGET_LUX) {
-        duty_percent = 100U
-            - (uint32_t)(lux - LIGHT_LOW_LUX)
-              * (100U - target_duty_percent)
-              / (LIGHT_TARGET_LUX - LIGHT_LOW_LUX);
-    } else {
-        duty_percent = target_duty_percent
-            * (LIGHT_SUFFICIENT_LUX - lux)
-            / (LIGHT_SUFFICIENT_LUX - LIGHT_TARGET_LUX);
-    }
-    return duty_percent;
+    const uint32_t span = LIGHT_SUFFICIENT_LUX - LIGHT_LOW_LUX;
+    return ((uint32_t)(LIGHT_SUFFICIENT_LUX - lux) * 100U + span / 2U) / span;
 }
 
-static int light_filter_lux(int lux)
+static int light_filter_adc(int adc_raw)
 {
     if (!light_filter_ready) {
-        light_lux_filtered = (float)lux;
+        light_adc_filtered = (float)adc_raw;
         light_filter_ready = true;
     } else {
-        light_lux_filtered += ((float)lux - light_lux_filtered)
+        light_adc_filtered += ((float)adc_raw - light_adc_filtered)
                               * LIGHT_FILTER_PERCENT / 100.0f;
     }
-    return (int)(light_lux_filtered + 0.5f);
+    return (int)(light_adc_filtered + 0.5f);
 }
 
 static bool light_in_dark_period(void)
@@ -435,7 +443,15 @@ static void light_output_update(bool light_valid, int light_lux)
 {
     uint32_t target = 0;
     if (light_valid && !light_in_dark_period()) {
-        target = light_percent_for_lux(light_lux);
+        uint32_t duty = light_percent_for_lux(light_lux);
+        if (light_enough && duty >= LIGHT_RESTART_DUTY_PERCENT) {
+            light_enough = false;
+            ESP_LOGI(TAG, "Light needed again (%d lux)", light_lux);
+        } else if (!light_enough && duty < LIGHT_MIN_DUTY_PERCENT) {
+            light_enough = true;
+            ESP_LOGI(TAG, "Enough light (%d lux): grow light OFF", light_lux);
+        }
+        target = light_enough ? 0U : duty;
     }
 
     uint32_t next = light_percent;
@@ -446,10 +462,19 @@ static void light_output_update(bool light_valid, int light_lux)
         next = next - target > LIGHT_MAX_STEP_PERCENT
              ? next - LIGHT_MAX_STEP_PERCENT : target;
     }
-    if (next != light_percent
-        && pwm_set_percent(LIGHT_PWM_CHANNEL, next) == ESP_OK) {
-        light_percent = next;
+    if (next == light_percent
+        || pwm_set_percent(LIGHT_PWM_CHANNEL, next) != ESP_OK) {
+        return;
     }
+    if (next == 0U) {
+        ESP_LOGI(TAG, "Light output OFF (%d lux)", light_lux);
+    } else if (next == 100U) {
+        ESP_LOGI(TAG, "Light output 100%% (%d lux)", light_lux);
+    } else if (light_percent == 0U || light_percent == 100U) {
+        ESP_LOGI(TAG, "Light output adjusting toward %u%% (%d lux)",
+                 (unsigned int)target, light_lux);
+    }
+    light_percent = next;
 }
 
 /* Must be called with readings_mutex held. */
@@ -466,7 +491,9 @@ static void display_refresh_locked(void)
         .soil_valid = readings.soil_valid,
         .soil_percent = readings.soil_percent,
         .light_valid = readings.light_valid,
-        .light_lux = readings.light_lux,
+        .light_lux = readings.light_over_range ? LIGHT_MAX_LUX
+                                               : readings.light_lux,
+        .light_over_range = readings.light_over_range,
         .fan_on = readings.fan_on,
         .light_percent = readings.light_percent,
         .pump_on = readings.pump_on,
@@ -495,6 +522,8 @@ static void display_refresh_locked(void)
     } else if (!readings.light_valid) {
         dashboard.status_level = ST7735_STATUS_WARNING;
         dashboard.status_text = "ERROR SENSOR LUZ";
+    } else if (readings.light_enough) {
+        dashboard.status_text = "LUZ SUFICIENTE";
     }
 
     /* A display failure must not stop the greenhouse control; log only when
@@ -554,10 +583,13 @@ static void dht11_task(void *arg)
 }
 
 static esp_err_t adc_read_average(adc_channel_t channel, int sample_count,
-                                  int *average)
+                                  uint32_t interval_us, int *average)
 {
     int sum = 0;
     for (int i = 0; i < sample_count; ++i) {
+        if (i > 0 && interval_us > 0) {
+            esp_rom_delay_us(interval_us);
+        }
         int sample = 0;
         esp_err_t err = adc_oneshot_read(sensor_adc_handle, channel, &sample);
         if (err != ESP_OK) {
@@ -576,10 +608,12 @@ static void sensor_task(void *arg)
         int light_raw = 0;
         esp_err_t light_result = adc_read_average(light_adc_channel,
                                                   LIGHT_SAMPLE_COUNT,
+                                                  LIGHT_SAMPLE_INTERVAL_US,
                                                   &light_raw);
         int soil_raw = 0;
         esp_err_t soil_result = adc_read_average(soil_adc_channel,
-                                                 SOIL_SAMPLE_COUNT, &soil_raw);
+                                                 SOIL_SAMPLE_COUNT, 0,
+                                                 &soil_raw);
         bool light_valid = light_result == ESP_OK;
         bool soil_valid = soil_result == ESP_OK;
         int soil_percent = soil_valid ? soil_adc_to_percent(soil_raw) : 0;
@@ -587,10 +621,14 @@ static void sensor_task(void *arg)
         water_level_update();
         pump_control_update(soil_valid, soil_percent, boot_button_pressed());
 
+        int light_adc = 0;
         int light_lux = 0;
         if (light_valid) {
-            light_lux = light_filter_lux(light_adc_to_lux(light_raw));
+            light_adc = light_filter_adc(light_raw);
+            light_lux = light_adc_to_lux(light_adc);
         }
+        bool light_over_range = light_valid
+                                && light_adc <= LIGHT_ADC_OVER_RANGE;
         light_output_update(light_valid, light_lux);
 
         if (!light_valid) {
@@ -603,8 +641,11 @@ static void sensor_task(void *arg)
         }
         if (++sensor_log_counter >= SENSOR_LOG_EVERY_N_PERIODS) {
             sensor_log_counter = 0;
-            ESP_LOGI(TAG, "Light sensor: ADC=%d, ~%d lux, output %u%%",
-                     light_raw, light_lux, (unsigned int)light_percent);
+            ESP_LOGI(TAG, "Light sensor: ADC=%d (filtered %d), ~%d lux%s, "
+                     "output %u%%%s", light_raw, light_adc, light_lux,
+                     light_over_range ? " (over range)" : "",
+                     (unsigned int)light_percent,
+                     light_enough ? " (enough light)" : "");
             ESP_LOGI(TAG, "Soil sensor: ADC=%d (dry=%d, wet=%d) -> %d%%",
                      soil_raw, SOIL_ADC_DRY, SOIL_ADC_WET, soil_percent);
         }
@@ -614,7 +655,9 @@ static void sensor_task(void *arg)
         if (light_valid) {
             readings.light_adc_raw = light_raw;
             readings.light_lux = light_lux;
+            readings.light_over_range = light_over_range;
         }
+        readings.light_enough = light_enough;
         readings.soil_valid = soil_valid;
         if (soil_valid) {
             readings.soil_adc_raw = soil_raw;

@@ -253,6 +253,8 @@ static uint64_t lcd_glyph(char character)
     case '/': return GLYPH(0x20, 0x10, 0x08, 0x04, 0x02);
     case '!': return GLYPH(0x00, 0x00, 0x5F, 0x00, 0x00);
     case '?': return GLYPH(0x02, 0x01, 0x51, 0x09, 0x06);
+    case '+': return GLYPH(0x08, 0x08, 0x3E, 0x08, 0x08);
+    case '>': return GLYPH(0x41, 0x22, 0x14, 0x08, 0x00);
     /* '*' is rendered as a degree sign. */
     case '*': return GLYPH(0x06, 0x09, 0x09, 0x06, 0x00);
     default:  return 0;
@@ -351,31 +353,34 @@ static void lcd_draw_char_icon(int x, int y, const char *const *rows,
     }
 }
 
-static const char *const icon_drop[] = {
-    "....#....",
-    "...###...",
-    "...###...",
-    "..#####..",
-    ".#######.",
-    ".#w#####.",
-    "#w#######",
-    "#ww######",
-    ".#ww####.",
-    "..#####..",
+/* Soil moisture: water drop next to a sprout growing from the soil. */
+static const char *const icon_soil[] = {
+    "..#.......",
+    "..#.....gg",
+    ".###...ggg",
+    ".###..ggg.",
+    "#####.gg..",
+    "#w###.s...",
+    ".###..sgg.",
+    "......sg..",
+    ".bbbbbbbbb",
+    "bbkbbbbkbb",
+    "bbbbbkbbbb",
 };
 
+/* Air humidity: cloud with falling drops. */
 static const char *const icon_humidity[] = {
-    "....#....",
-    "...###...",
-    "..#####..",
-    "..##w##..",
-    "...###...",
-    ".........",
-    ".##...##.",
-    "#..###..#",
-    ".........",
-    ".##...##.",
-    "#..###..#",
+    "...##.....",
+    "..#ww#.##.",
+    ".#w######.",
+    "##########",
+    "##########",
+    ".########.",
+    "..........",
+    "..d....d..",
+    ".ddd..ddd.",
+    ".ddd..ddd.",
+    "..d....d..",
 };
 
 static const char *const icon_thermometer[] = {
@@ -670,7 +675,7 @@ typedef enum {
 static void lcd_draw_sensor_card(int x, sensor_icon_t icon, const char *label,
                                  lcd_rgb_t accent, lcd_rgb_t bar_end,
                                  const char *value, const char *suffix,
-                                 int bar_percent)
+                                 const char *superscript, int bar_percent)
 {
     const int y = CARD_Y;
     const uint16_t white = lcd_color(COLOR_TEXT);
@@ -681,17 +686,21 @@ static void lcd_draw_sensor_card(int x, sensor_icon_t icon, const char *label,
 
     switch (icon) {
     case SENSOR_ICON_MOISTURE: {
+        const lcd_rgb_t soil = {150, 95, 45};
         const uint16_t colors[] = {
-            lcd_color(accent), lcd_color(lcd_mix(accent, COLOR_TEXT, 70)),
+            lcd_color(COLOR_CYAN), lcd_color(lcd_mix(COLOR_CYAN, COLOR_TEXT, 70)),
+            lcd_color(COLOR_GREEN), lcd_dim(COLOR_GREEN, 60),
+            lcd_color(soil), lcd_dim(soil, 60),
         };
-        lcd_draw_char_icon(x + 2, y + 3, icon_drop, 10, "#w", colors);
+        lcd_draw_char_icon(x + 1, y + 3, icon_soil, 11, "#wgsbk", colors);
         break;
     }
     case SENSOR_ICON_HUMIDITY: {
+        const lcd_rgb_t cloud = {190, 200, 215};
         const uint16_t colors[] = {
-            lcd_color(COLOR_CYAN), lcd_color(lcd_mix(COLOR_CYAN, COLOR_TEXT, 70)),
+            lcd_color(cloud), lcd_color(COLOR_TEXT), lcd_color(COLOR_CYAN),
         };
-        lcd_draw_char_icon(x + 2, y + 3, icon_humidity, 11, "#w", colors);
+        lcd_draw_char_icon(x + 1, y + 3, icon_humidity, 11, "#wd", colors);
         break;
     }
     case SENSOR_ICON_LUX:
@@ -708,11 +717,17 @@ static void lcd_draw_sensor_card(int x, sensor_icon_t icon, const char *label,
     }
     lcd_draw_text(label_x, y + 4, label, lcd_color(COLOR_LABEL), 1);
 
-    /* Big value with a small unit suffix; falls back to the small font when
-     * the value would not fit inside the card. */
+    /* Big value with a small unit suffix and an optional superscript above
+     * it; falls back to the small font when the value would not fit inside
+     * the card. */
     const int available = CARD_W - 4;
     int scale = 2;
     int suffix_width = suffix[0] != '\0' ? lcd_text_width(suffix, 1) + 1 : 0;
+    int superscript_width = superscript[0] != '\0'
+                          ? lcd_text_width(superscript, 1) + 1 : 0;
+    if (superscript_width > suffix_width) {
+        suffix_width = superscript_width;
+    }
     int total = lcd_text_width(value, scale) + suffix_width;
     if (total > available) {
         scale = 1;
@@ -723,6 +738,9 @@ static void lcd_draw_sensor_card(int x, sensor_icon_t icon, const char *label,
     int end_x = lcd_draw_text(value_x, value_y, value, white, scale);
     if (suffix[0] != '\0') {
         lcd_draw_text(end_x, y + 23, suffix, white, 1);
+    }
+    if (superscript[0] != '\0') {
+        lcd_draw_text(end_x, y + 15, superscript, lcd_color(accent), 1);
     }
 
     const int bar_x = x + 4;
@@ -940,7 +958,7 @@ esp_err_t st7735_display_show_dashboard(const st7735_dashboard_t *dashboard)
     snprintf(value, sizeof(value), "%d", soil);
     lcd_draw_sensor_card(2, SENSOR_ICON_MOISTURE, "SOIL", COLOR_BLUE,
                          COLOR_CYAN, dashboard->soil_valid ? value : "--",
-                         dashboard->soil_valid ? "%" : "",
+                         dashboard->soil_valid ? "%" : "", "",
                          dashboard->soil_valid ? soil : 0);
 
     int humidity = (int)(dashboard->humidity + 0.5f);
@@ -948,7 +966,7 @@ esp_err_t st7735_display_show_dashboard(const st7735_dashboard_t *dashboard)
     lcd_draw_sensor_card(42, SENSOR_ICON_HUMIDITY, "HUM", COLOR_GREEN,
                          (lcd_rgb_t){120, 240, 140},
                          dashboard->dht_valid ? value : "--",
-                         dashboard->dht_valid ? "%" : "",
+                         dashboard->dht_valid ? "%" : "", "",
                          dashboard->dht_valid ? humidity : 0);
 
     int lux = dashboard->light_lux < 0 ? 0 : dashboard->light_lux;
@@ -962,12 +980,16 @@ esp_err_t st7735_display_show_dashboard(const st7735_dashboard_t *dashboard)
         snprintf(value, sizeof(value), "%d", lux / 1000);
         snprintf(suffix, sizeof(suffix), "K");
     }
-    /* Logarithmic bar: 1 lux .. 100 klux (full sun). */
-    int lux_percent = (int)(log10f((float)lux + 1.0f) * 20.0f);
+    /* Logarithmic bar: 1 lux .. 100 klux (full sun); full when the sensor is
+     * beyond its calibrated range. */
+    int lux_percent = dashboard->light_over_range
+                    ? 100 : (int)(log10f((float)lux + 1.0f) * 20.0f);
     lcd_draw_sensor_card(82, SENSOR_ICON_LUX, "LUX", COLOR_YELLOW,
                          (lcd_rgb_t){255, 230, 120},
                          dashboard->light_valid ? value : "--",
                          dashboard->light_valid ? suffix : "",
+                         dashboard->light_valid && dashboard->light_over_range
+                             ? "+" : "",
                          dashboard->light_valid ? lux_percent : 0);
 
     int tenths = (int)lroundf(dashboard->temperature_c * 10.0f);
@@ -977,7 +999,7 @@ esp_err_t st7735_display_show_dashboard(const st7735_dashboard_t *dashboard)
     /* Temperature bar spans 0..50 C (DHT11 range). */
     lcd_draw_sensor_card(122, SENSOR_ICON_TEMPERATURE, "TEMP", COLOR_RED,
                          COLOR_ORANGE, dashboard->dht_valid ? value : "--",
-                         dashboard->dht_valid ? suffix : "",
+                         dashboard->dht_valid ? suffix : "", "",
                          dashboard->dht_valid ? tenths / 5 : 0);
 
     lcd_draw_actuators(dashboard);

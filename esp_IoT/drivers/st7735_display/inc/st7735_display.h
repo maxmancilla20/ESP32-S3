@@ -26,7 +26,8 @@ typedef struct {
     int soil_percent;
     bool light_valid;
     int light_lux;
-
+    /* Lux above the sensor's calibrated range; shown as "NNK+". */
+    bool light_over_range;
     bool fan_on;
     /* Grow-light PWM duty: 0 = OFF, 100 = ON, otherwise shown as "NN%". */
     uint8_t light_percent;
