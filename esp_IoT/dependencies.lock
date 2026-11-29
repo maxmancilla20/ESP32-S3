@@ -9,6 +9,30 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 3.0.3
+  espressif/mosquitto:
+    component_hash: 2d20d3d770e1eba2d760febdfda1a42fefe76d535e5805985c4cc3cefafe8450
+    dependencies:
+    - name: espressif/sock_utils
+      registry_url: https://components.espressif.com
+      require: private
+      version: ^0.2
+    - name: idf
+      require: private
+      version: '>=5.1'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 2.0.20~9
+  espressif/sock_utils:
+    component_hash: b2e5cafc60dfefd05720ababb9fca0dfe2830fb9d71f97e5336de36a84c591c9
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 0.2.2
   idf:
     source:
       type: idf
@@ -22,7 +46,8 @@ dependencies:
     version: 2.0.0
 direct_dependencies:
 - espressif/led_strip
+- espressif/mosquitto
 - waveshare/esp_lcd_st7735
-manifest_hash: c44d440da0bf5db86fdebde107ae684772f739541b96b834ede29ff9988bb5a2
+manifest_hash: 0a897f882f2178cf13dd3f11e7c24be98bdf40afa12665775b556d1201851a8f
 target: esp32c3
 version: 2.0.0

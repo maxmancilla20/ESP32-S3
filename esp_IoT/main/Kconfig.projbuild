@@ -1,3 +1,30 @@
 menu "Example configuration"
     rsource "../esp-idf-lib/devtools/Kconfig.i2c"
 endmenu
+
+menu "Greenhouse Network"
+    config GREENHOUSE_WIFI_SSID
+        string "2.4 GHz Wi-Fi SSID"
+        default ""
+
+    config GREENHOUSE_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+
+    config GREENHOUSE_MQTT_USERNAME
+        string "MQTT username"
+        default "greenhouse"
+
+    config GREENHOUSE_MQTT_PASSWORD
+        string "MQTT password"
+        default ""
+
+    config GREENHOUSE_MQTT_PORT
+        int "Local MQTT broker port"
+        range 1 65535
+        default 1883
+
+    config GREENHOUSE_MQTT_TOPIC
+        string "Telemetry topic"
+        default "greenhouse/esp32c3/telemetry"
+endmenu
