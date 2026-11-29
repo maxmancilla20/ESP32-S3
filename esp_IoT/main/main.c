@@ -1,26 +1,19 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
+#include <stdlib.h>
 #include <time.h>
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_log.h"
 #include "esp_check.h"
-#include "esp_event.h"
-#include "esp_netif.h"
-#include "esp_netif_ip_addr.h"
-#include "esp_wifi.h"
-#include "mqtt_client.h"
-#include "mosq_broker.h"
-#include "nvs_flash.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "board_pins.h"
+#include "mqtt_server.h"
 #include "st7735_display.h"
 #include "dht.h"
 
@@ -28,13 +21,8 @@
 #define DHT_TASK_PERIOD_MS 2000
 /* Both tasks render the dashboard (localtime_r, printf); size in bytes. */
 #define TASK_STACK_BYTES 4096
-#define NETWORK_TASK_STACK_BYTES 6144
-#define MQTT_BROKER_TASK_STACK_BYTES 8192
-#define MQTT_PUBLISH_TASK_STACK_BYTES 4096
 #define MQTT_PUBLISH_PERIOD_MS 2000
-#define MQTT_PAYLOAD_SIZE 384
-#define WIFI_CONNECTED_BIT BIT0
-#define MQTT_CONNECTED_BIT BIT0
+#define SNTP_SERVER "pool.ntp.org"
 /* Light samples are spread over 20 ms (two mains cycles at 100 Hz, 2.4 at
  * 120 Hz) so that lamp flicker averages out instead of adding noise. */
 #define LIGHT_SAMPLE_COUNT 20
@@ -150,7 +138,6 @@ typedef struct {
     bool pump_locked;
     bool pump_lockout;
     bool water_low;
-    bool wifi_connected;
 } sensor_readings_t;
 
 static const char *TAG = "esp32c3_supermini";
@@ -159,9 +146,6 @@ static adc_channel_t light_adc_channel;
 static adc_channel_t soil_adc_channel;
 static SemaphoreHandle_t readings_mutex;
 static sensor_readings_t readings;
-static EventGroupHandle_t wifi_event_group;
-static EventGroupHandle_t mqtt_event_group;
-static esp_mqtt_client_handle_t mqtt_client;
 static bool display_ready;
 static esp_err_t last_display_error = ESP_OK;
 
@@ -521,11 +505,20 @@ static void display_refresh_locked(void)
         .pump_locked = readings.pump_locked,
         .water_level = readings.water_low ? ST7735_WATER_LEVEL_LOW
                                           : ST7735_WATER_LEVEL_OK,
-        .wifi_connected = readings.wifi_connected,
         .status_level = ST7735_STATUS_OK,
         .status_text = "SISTEMA OK",
     };
     dashboard.clock_valid = clock_get(&dashboard.clock);
+
+    /* With Wi-Fi up, the OK banner shows the broker IP for MQTT apps. */
+    char wifi_ip[16];
+    char ok_text[24];
+    dashboard.wifi_connected = mqtt_server_get_wifi_ip(wifi_ip,
+                                                       sizeof(wifi_ip));
+    if (dashboard.wifi_connected) {
+        snprintf(ok_text, sizeof(ok_text), "OK %s", wifi_ip);
+        dashboard.status_text = ok_text;
+    }
 
     if (readings.water_low) {
         dashboard.status_level = ST7735_STATUS_ALARM;
@@ -695,266 +688,29 @@ static void sensor_task(void *arg)
     }
 }
 
-static void wifi_readiness_update(bool connected)
+/* Called by the MQTT server's publish task. */
+static void mqtt_telemetry_get(mqtt_server_telemetry_t *out)
 {
-    if (connected) {
-        xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
-    } else {
-        xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
-    }
-
     xSemaphoreTake(readings_mutex, portMAX_DELAY);
-    readings.wifi_connected = connected;
+    *out = (mqtt_server_telemetry_t){
+        .dht_valid = readings.dht_valid,
+        .temperature_c = readings.temperature_c,
+        .humidity = readings.humidity,
+        .soil_valid = readings.soil_valid,
+        .soil_percent = readings.soil_percent,
+        .light_valid = readings.light_valid,
+        .light_lux = readings.light_over_range ? LIGHT_MAX_LUX
+                                               : readings.light_lux,
+        .light_over_range = readings.light_over_range,
+        .light_percent = readings.light_percent,
+        .light_enough = readings.light_enough,
+        .water_low = readings.water_low,
+        .fan_on = readings.fan_on,
+        .pump_on = readings.pump_on,
+        .pump_locked = readings.pump_locked,
+        .pump_lockout = readings.pump_lockout,
+    };
     xSemaphoreGive(readings_mutex);
-}
-
-static void wifi_event_handler(void *arg, esp_event_base_t event_base,
-                               int32_t event_id, void *event_data)
-{
-    (void)arg;
-
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        esp_err_t err = esp_wifi_connect();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Wi-Fi connect request failed: %s",
-                     esp_err_to_name(err));
-        }
-    } else if (event_base == WIFI_EVENT
-               && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        wifi_readiness_update(false);
-        esp_err_t err = esp_wifi_connect();
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Wi-Fi reconnect request failed: %s",
-                     esp_err_to_name(err));
-        }
-    } else if (event_base == IP_EVENT
-               && event_id == IP_EVENT_STA_GOT_IP) {
-        const ip_event_got_ip_t *event = event_data;
-        ESP_LOGI(TAG, "Wi-Fi connected, broker host IP: " IPSTR,
-                 IP2STR(&event->ip_info.ip));
-        wifi_readiness_update(true);
-    }
-}
-
-static esp_err_t wifi_start_and_wait(void)
-{
-    wifi_config_t wifi_config = {0};
-    const size_t ssid_length = strlen(CONFIG_GREENHOUSE_WIFI_SSID);
-    const size_t password_length = strlen(CONFIG_GREENHOUSE_WIFI_PASSWORD);
-    if (ssid_length == 0 || ssid_length > sizeof(wifi_config.sta.ssid)
-        || password_length > sizeof(wifi_config.sta.password)) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "NVS init failed");
-    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "Network interface init failed");
-    ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG,
-                        "Default event loop init failed");
-    ESP_RETURN_ON_FALSE(esp_netif_create_default_wifi_sta() != NULL,
-                        ESP_ERR_NO_MEM, TAG,
-                        "Wi-Fi station interface creation failed");
-
-    const wifi_init_config_t init_config = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_RETURN_ON_ERROR(esp_wifi_init(&init_config), TAG, "Wi-Fi init failed");
-    ESP_RETURN_ON_ERROR(esp_event_handler_register(
-                            WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler,
-                            NULL),
-                        TAG, "Wi-Fi event registration failed");
-    ESP_RETURN_ON_ERROR(esp_event_handler_register(
-                            IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler,
-                            NULL),
-                        TAG, "IP event registration failed");
-
-    memcpy(wifi_config.sta.ssid, CONFIG_GREENHOUSE_WIFI_SSID, ssid_length);
-    memcpy(wifi_config.sta.password, CONFIG_GREENHOUSE_WIFI_PASSWORD,
-           password_length);
-    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG,
-                        "Wi-Fi station mode setup failed");
-    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), TAG,
-                        "Wi-Fi credentials setup failed");
-    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Wi-Fi start failed");
-
-    xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE,
-                        portMAX_DELAY);
-    return ESP_OK;
-}
-
-static int mqtt_authenticate(const char *client_id, const char *username,
-                             const char *password, int password_len)
-{
-    (void)client_id;
-
-    const size_t expected_password_len =
-        strlen(CONFIG_GREENHOUSE_MQTT_PASSWORD);
-    if (username == NULL || password == NULL || password_len < 0
-        || strcmp(username, CONFIG_GREENHOUSE_MQTT_USERNAME) != 0
-        || (size_t)password_len != expected_password_len
-        || memcmp(password, CONFIG_GREENHOUSE_MQTT_PASSWORD,
-                  expected_password_len) != 0) {
-        ESP_LOGW(TAG, "Rejected MQTT client with invalid credentials");
-        return 1;
-    }
-    return 0;
-}
-
-static void mqtt_broker_task(void *arg)
-{
-    (void)arg;
-
-    struct mosq_broker_config config = {
-        .host = "0.0.0.0",
-        .port = CONFIG_GREENHOUSE_MQTT_PORT,
-        .handle_connect_cb = mqtt_authenticate,
-        .handle_message_cb = NULL,
-        .tls_cfg = NULL,
-    };
-
-    for (;;) {
-        int result = mosq_broker_run(&config);
-        ESP_LOGE(TAG, "MQTT broker stopped with code %d; retrying", result);
-        vTaskDelay(pdMS_TO_TICKS(5000));
-    }
-}
-
-static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
-                               int32_t event_id, void *event_data)
-{
-    (void)handler_args;
-    (void)base;
-    (void)event_data;
-
-    if (event_id == MQTT_EVENT_CONNECTED) {
-        ESP_LOGI(TAG, "ESP telemetry client connected to local broker");
-        xEventGroupSetBits(mqtt_event_group, MQTT_CONNECTED_BIT);
-    } else if (event_id == MQTT_EVENT_DISCONNECTED
-               || event_id == MQTT_EVENT_ERROR) {
-        xEventGroupClearBits(mqtt_event_group, MQTT_CONNECTED_BIT);
-        ESP_LOGW(TAG, "ESP telemetry client disconnected from local broker");
-    }
-}
-
-static esp_err_t mqtt_client_start(void)
-{
-    const esp_mqtt_client_config_t config = {
-        .broker.address.uri = "mqtt://127.0.0.1",
-        .broker.address.port = CONFIG_GREENHOUSE_MQTT_PORT,
-        .credentials.client_id = "greenhouse-telemetry",
-        .credentials.username = CONFIG_GREENHOUSE_MQTT_USERNAME,
-        .credentials.authentication.password = CONFIG_GREENHOUSE_MQTT_PASSWORD,
-        .session.protocol_ver = MQTT_PROTOCOL_V_5,
-        .network.reconnect_timeout_ms = 1000,
-    };
-
-    mqtt_client = esp_mqtt_client_init(&config);
-    ESP_RETURN_ON_FALSE(mqtt_client != NULL, ESP_ERR_NO_MEM, TAG,
-                        "MQTT client creation failed");
-    ESP_RETURN_ON_ERROR(esp_mqtt_client_register_event(
-                            mqtt_client, ESP_EVENT_ANY_ID, mqtt_event_handler,
-                            NULL),
-                        TAG, "MQTT event registration failed");
-    return esp_mqtt_client_start(mqtt_client);
-}
-
-static void mqtt_publish_task(void *arg)
-{
-    (void)arg;
-
-    for (;;) {
-        xEventGroupWaitBits(mqtt_event_group, MQTT_CONNECTED_BIT, pdFALSE,
-                            pdTRUE, portMAX_DELAY);
-        vTaskDelay(pdMS_TO_TICKS(MQTT_PUBLISH_PERIOD_MS));
-        if ((xEventGroupGetBits(mqtt_event_group) & MQTT_CONNECTED_BIT) == 0) {
-            continue;
-        }
-
-        sensor_readings_t snapshot;
-        xSemaphoreTake(readings_mutex, portMAX_DELAY);
-        snapshot = readings;
-        xSemaphoreGive(readings_mutex);
-
-        char payload[MQTT_PAYLOAD_SIZE];
-        int payload_length = snprintf(
-            payload, sizeof(payload),
-            "{\"temperature_c\":%.1f,\"humidity_pct\":%.1f,"
-            "\"dht_valid\":%s,\"soil_pct\":%d,\"soil_valid\":%s,"
-            "\"light_lux\":%d,\"light_valid\":%s,\"light_pct\":%u,"
-            "\"water_low\":%s,\"fan_on\":%s,\"pump_on\":%s,"
-            "\"pump_locked\":%s,\"pump_lockout\":%s,"
-            "\"wifi_connected\":%s}",
-            (double)snapshot.temperature_c, (double)snapshot.humidity,
-            snapshot.dht_valid ? "true" : "false", snapshot.soil_percent,
-            snapshot.soil_valid ? "true" : "false", snapshot.light_lux,
-            snapshot.light_valid ? "true" : "false",
-            (unsigned int)snapshot.light_percent,
-            snapshot.water_low ? "true" : "false",
-            snapshot.fan_on ? "true" : "false",
-            snapshot.pump_on ? "true" : "false",
-            snapshot.pump_locked ? "true" : "false",
-            snapshot.pump_lockout ? "true" : "false",
-            snapshot.wifi_connected ? "true" : "false");
-        if (payload_length < 0 || (size_t)payload_length >= sizeof(payload)) {
-            ESP_LOGE(TAG, "MQTT telemetry payload formatting failed");
-            continue;
-        }
-
-        int message_id = esp_mqtt_client_publish(
-            mqtt_client, CONFIG_GREENHOUSE_MQTT_TOPIC, payload,
-            payload_length, 0, 1);
-        if (message_id < 0) {
-            ESP_LOGW(TAG, "MQTT telemetry publish failed");
-        }
-    }
-}
-
-static void mqtt_network_task(void *arg)
-{
-    (void)arg;
-
-    if (CONFIG_GREENHOUSE_MQTT_USERNAME[0] == '\0'
-        || CONFIG_GREENHOUSE_MQTT_PASSWORD[0] == '\0') {
-        ESP_LOGE(TAG, "Set MQTT username and password in idf.py menuconfig");
-        vTaskDelete(NULL);
-        return;
-    }
-
-    wifi_event_group = xEventGroupCreate();
-    if (wifi_event_group == NULL) {
-        ESP_LOGE(TAG, "Could not create Wi-Fi event group");
-        vTaskDelete(NULL);
-        return;
-    }
-    esp_err_t err = wifi_start_and_wait();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Wi-Fi setup failed: %s", esp_err_to_name(err));
-        vTaskDelete(NULL);
-        return;
-    }
-
-    mqtt_event_group = xEventGroupCreate();
-    if (mqtt_event_group == NULL) {
-        ESP_LOGE(TAG, "Could not create MQTT event group");
-        vTaskDelete(NULL);
-        return;
-    }
-    if (xTaskCreate(mqtt_broker_task, "mqtt_broker",
-                    MQTT_BROKER_TASK_STACK_BYTES, NULL, 6, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Could not create MQTT broker task");
-        vTaskDelete(NULL);
-        return;
-    }
-
-    err = mqtt_client_start();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "MQTT telemetry client start failed: %s",
-                 esp_err_to_name(err));
-        vTaskDelete(NULL);
-        return;
-    }
-    if (xTaskCreate(mqtt_publish_task, "mqtt_publish",
-                    MQTT_PUBLISH_TASK_STACK_BYTES, NULL, 4, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Could not create MQTT telemetry task");
-    }
-    vTaskDelete(NULL);
 }
 
 static void sensor_adc_init(void)
@@ -991,6 +747,10 @@ static void sensor_adc_init(void)
 
 void app_main(void)
 {
+    /* Set before any task calls localtime_r(). */
+    setenv("TZ", CONFIG_GREENHOUSE_TIMEZONE, 1);
+    tzset();
+
     outputs_init();
     readings_mutex = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(readings_mutex != NULL ? ESP_OK : ESP_ERR_NO_MEM);
@@ -1016,8 +776,21 @@ void app_main(void)
                                NULL, 5, NULL);
     ESP_ERROR_CHECK(task_created == pdPASS ? ESP_OK : ESP_FAIL);
 
-    task_created = xTaskCreate(mqtt_network_task, "mqtt_network",
-                               NETWORK_TASK_STACK_BYTES,
-                               NULL, 5, NULL);
-    ESP_ERROR_CHECK(task_created == pdPASS ? ESP_OK : ESP_FAIL);
+    const mqtt_server_config_t mqtt_config = {
+        .wifi_ssid = CONFIG_GREENHOUSE_WIFI_SSID,
+        .wifi_password = CONFIG_GREENHOUSE_WIFI_PASSWORD,
+        .username = CONFIG_GREENHOUSE_MQTT_USERNAME,
+        .password = CONFIG_GREENHOUSE_MQTT_PASSWORD,
+        .port = CONFIG_GREENHOUSE_MQTT_PORT,
+        .telemetry_topic = CONFIG_GREENHOUSE_MQTT_TOPIC,
+        .publish_period_ms = MQTT_PUBLISH_PERIOD_MS,
+        .sntp_server = SNTP_SERVER,
+        .get_telemetry = mqtt_telemetry_get,
+    };
+    /* Network problems must not stop the greenhouse control. */
+    esp_err_t mqtt_result = mqtt_server_start(&mqtt_config);
+    if (mqtt_result != ESP_OK) {
+        ESP_LOGE(TAG, "MQTT server disabled (%s); set Greenhouse Network "
+                 "in idf.py menuconfig", esp_err_to_name(mqtt_result));
+    }
 }

@@ -11,15 +11,18 @@ esp_IoT/
 ├── CMakeLists.txt                 # Project build setup and component search paths
 ├── dependencies.lock              # Resolved ESP-IDF component versions
 ├── sdkconfig                      # ESP-IDF project configuration
+├── sdkconfig.defaults             # 4 MB flash, large app partition, lwIP sockets
 ├── main/
 │   ├── main.c                     # Application startup and FreeRTOS tasks
 │   ├── CMakeLists.txt             # Registers main.c and its driver dependencies
+│   ├── Kconfig.projbuild          # Greenhouse Network menuconfig options
 │   └── idf_component.yml          # Managed component requirements
 ├── drivers/                       # Project-specific hardware drivers
 │   ├── board_config/              # Shared ESP32-C3 SuperMini GPIO assignments
 │   ├── bmp180/
 │   ├── buzzer/
 │   ├── ir_nec/
+│   ├── mqtt_server/               # Wi-Fi, SNTP, local Mosquitto broker and telemetry
 │   ├── oled_display/
 │   ├── rgb_led/
 │   └── st7735_display/
@@ -45,9 +48,9 @@ drivers/<driver>/
 2. Every 500 ms the sensor task averages 20 ADC samples of the light sensor (GPIO 0, spread over 20 ms to cancel 100/120 Hz lamp flicker) and eight of the soil sensor (GPIO 1), reads the float switch (GPIO 3) and the BOOT button (GPIO 9), runs the pump and light control, and logs the raw ADC values every 5 s for calibration.
 3. Every 2,000 ms the DHT11 task reads GPIO 20 and runs the fan control. The last valid reading is kept until 3 consecutive reads fail.
 4. Both sensor tasks build an `st7735_dashboard_t` (`display_refresh_locked()`) and redraw the dashboard while holding the readings mutex. The actuator tiles show the real fan, light (duty %), pump, and float-switch states; the Wi-Fi icon reflects the station connection. The status banner shows, in priority order: low water, soil-sensor error, pump locked, DHT11 error, light-sensor error, `LUZ SUFICIENTE` (grow light off because ambient light is enough), or `SISTEMA OK`.
-5. After connecting to 2.4 GHz Wi-Fi, the ESP32-C3 starts the Espressif Mosquitto broker on TCP port 1883 and an MQTT 5 client that publishes a retained JSON telemetry snapshot every 2 s to `greenhouse/esp32c3/telemetry`. The device currently has no MQTT command subscription, so MQTT cannot operate the actuators.
+5. `main.c` calls `mqtt_server_start()` (`drivers/mqtt_server/`) with the **Greenhouse Network** values and a callback that copies the readings under the mutex; a configuration error is logged and the greenhouse keeps running without network. After connecting to 2.4 GHz Wi-Fi (power save disabled so the broker answers immediately), the ESP32-C3 starts SNTP (`pool.ntp.org`, time zone `GREENHOUSE_TIMEZONE`, default `CST6`), the Espressif Mosquitto broker on TCP port 1883, and a local MQTT 5 client that publishes a retained JSON telemetry snapshot every 2 s to `greenhouse/esp32c3/telemetry`. The broker task runs below the control tasks' priority, so network traffic cannot delay the pump or light control. While Wi-Fi is connected and there are no alerts, the banner shows `OK <IP>` (the address to use in MQTT apps). The device currently has no MQTT command subscription, so MQTT cannot operate the actuators. Once SNTP sets the clock the dashboard shows the local time and the 06:00-22:00 light photoperiod becomes active.
 
-Configure the Wi-Fi SSID/password and MQTT username/password under **Greenhouse Network** in `idf.py menuconfig`; these values are stored in the ignored local `sdkconfig`. In MyMQTT, connect to the ESP32's logged local IP on port `1883`, select MQTT 5, leave SSL/TLS disabled for this LAN-only setup, and subscribe to `greenhouse/esp32c3/telemetry`. Reserve the ESP32's DHCP address in the router if you want the host IP to remain stable. Do not forward port 1883 to the Internet.
+Configure the Wi-Fi SSID/password and MQTT username/password under **Greenhouse Network** in `idf.py menuconfig`; these values are stored in the ignored local `sdkconfig`. `sdkconfig.defaults` selects 4 MB flash, the large single-app partition (the Wi-Fi + MQTT + broker image does not fit the default 1 MB partition), and 16 lwIP sockets; these defaults only apply when `sdkconfig` is created, so delete an existing `sdkconfig` (or set the same options in `menuconfig`) after updating. In MyMQTT, connect to the IP shown on the display banner (also logged as `broker host IP`) on port `1883` with the configured username/password, select MQTT 5 (3.1.1 also works), leave SSL/TLS disabled for this LAN-only setup, and subscribe to `greenhouse/esp32c3/telemetry`. Reserve the ESP32's DHCP address in the router if you want the host IP to remain stable. Do not forward port 1883 to the Internet.
 
 Runtime errors (PWM updates, display refresh) are logged instead of rebooting the controller. All thresholds are `#define`s at the top of `main.c`.
 
@@ -57,7 +60,7 @@ Runtime errors (PWM updates, display refresh) are logged instead of rebooting th
 |---|---|
 | **Fan** (GPIO 5) | On at humidity >= 75%, off at <= 65%, keeps its state in between. Forced off after 3 consecutive DHT11 failures (about 6 s). |
 | **Pump** (GPIO 7) | Starts when soil < 35% and water is sufficient; stops at >= 55%. Each run is limited to 10 s; if the soil has not reached 55%, it waits 5 min for the water to soak in and retries. After 3 runs without reaching 55% it locks (`BLOQ` / `BOMBA BLOQUEADA`) until the BOOT button is pressed or the soil reaches 55%. Low water or a soil-sensor error stop it immediately and start a soak period without counting a run. |
-| **Light** (GPIO 10) | Duty linear in the filtered lux: 100% at <= 5,000 lux, 50% at 17,500 lux, 0% at >= 30,000 lux. The raw ADC is low-pass filtered (25% per sample) before converting to lux, so over-range readings (clamped at 30,000 lux) do not bias the average. Hysteresis: when the computed duty falls below 15% (about 26,250 lux) the light switches fully OFF (`Enough light` log, `LUZ SUFICIENTE` banner) and only restarts when the duty reaches 25% (about 23,750 lux) and the duty ramps at most 5% per 500 ms (0-100% in 10 s), which damps the loop formed when the lamp shines on its own sensor. The log reports when the output reaches OFF or 100% and when it leaves those states. Once the clock is set (e.g. via SNTP) the light is off outside the 06:00-22:00 photoperiod; without a valid clock it follows the lux only. |
+| **Light** (GPIO 10) | Duty linear in the filtered lux: 100% at <= 5,000 lux, 50% at 17,500 lux, 0% at >= 30,000 lux. The raw ADC is low-pass filtered (25% per sample) before converting to lux, so over-range readings (clamped at 30,000 lux) do not bias the average. Hysteresis: when the computed duty falls below 15% (about 26,250 lux) the light switches fully OFF (`Enough light` log, `LUZ SUFICIENTE` banner) and only restarts when the duty reaches 25% (about 23,750 lux). The duty ramps at most 5% per 500 ms (0-100% in 10 s), which damps the loop formed when the lamp shines on its own sensor. The log reports when the output reaches OFF or 100% and when it leaves those states. Once SNTP sets the clock the light is off outside the 06:00-22:00 photoperiod; without a valid clock it follows the lux only. |
 | **Water level** (GPIO 3) | Low water is applied immediately; returning to OK requires 4 consecutive readings (2 s). |
 
 The BMP180, OLED, NEC transceiver, buzzer, and RGB LED drivers are not started by this board configuration; their previous pin assignments are not used.
@@ -67,6 +70,7 @@ The BMP180, OLED, NEC transceiver, buzzer, and RGB LED drivers are not started b
 | Driver | Location | What it does | GPIO / interface |
 |---|---|---|---|
 | **Board GPIO map** | `drivers/board_config/inc/board_pins.h` | Central pin assignments for the ESP32-C3 SuperMini wiring. | GPIO assignments are listed below. |
+| **MQTT server** | `drivers/mqtt_server/` | `mqtt_server_start()` initializes NVS and Wi-Fi STA (power save off, automatic reconnect), starts SNTP, runs the Espressif Mosquitto broker on `0.0.0.0:<port>` with username/password authentication, and publishes a retained JSON snapshot (filled by the application's callback) through a local MQTT 5 client. `mqtt_server_get_wifi_ip()` returns the station IP for the dashboard banner. | Wi-Fi 2.4 GHz; MQTT TCP port 1883 by default. |
 | **DHT11** | External `esp-idf-lib/components/dht` component | Reads temperature and humidity. | Single-wire data: GPIO 20. |
 | **ST7735 display** | `drivers/st7735_display/` | Renders a landscape 160x128 dashboard (`st7735_display_show_dashboard()`): header with WiFi icon (red slash when offline) and date/time (uptime until the system clock is set, e.g. by SNTP), four sensor cards (soil, humidity, lux, temperature) with progress bars, an actuator panel (fan ON/OFF, light OFF/NN%/ON, pump ON/OFF/BLOQ, water tank OK/BAJO/N/D), and a status banner. Colors use RGB element order. If the image appears mirrored or upside down, adjust `LCD_MIRROR_X`/`LCD_MIRROR_Y` in `st7735_display.c`. | `A0` GPIO 8, `SDA` GPIO 6, `SCK` GPIO 4. `RESET` tied to 3.3 V (software reset), `CS` tied to GND. TFT `LED` backlight is not assigned to an MCU GPIO. |
 | **Soil sensor** | `main/main.c` | FC-28 resistive probe with LM393 module (analog output). The ADC value rises as the soil dries, so the percentage is `(SOIL_ADC_DRY - adc) / (SOIL_ADC_DRY - SOIL_ADC_WET)`. The provisional values (dry 4095, wet 1500) must be calibrated with the `Soil sensor: ADC=...` log line in dry and saturated soil. | Analog output (`AO`): GPIO 1, ADC1. |

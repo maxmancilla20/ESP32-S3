@@ -27,4 +27,11 @@ menu "Greenhouse Network"
     config GREENHOUSE_MQTT_TOPIC
         string "Telemetry topic"
         default "greenhouse/esp32c3/telemetry"
+
+    config GREENHOUSE_TIMEZONE
+        string "POSIX time zone (SNTP clock)"
+        default "CST6"
+        help
+            POSIX TZ string used for the dashboard clock and the light
+            photoperiod. "CST6" is Mexico central time (UTC-6, no DST).
 endmenu
