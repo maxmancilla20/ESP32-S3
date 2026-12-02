@@ -1,4 +1,6 @@
 dependencies:
+  espressif/mosquitto:
+    version: "2.0.20~9"
   espressif/led_strip:
     version: "^3.0.0"
   waveshare/esp_lcd_st7735:

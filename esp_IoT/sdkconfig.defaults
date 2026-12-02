@@ -1,0 +1,12 @@
+# Applied only when sdkconfig is created (new checkout, deleted sdkconfig or
+# "Set Espressif Device Target"). Wi-Fi/MQTT credentials stay in the local,
+# git-ignored sdkconfig via menuconfig > Greenhouse Network.
+CONFIG_IDF_TARGET="esp32c3"
+
+# ESP32-C3 SuperMini: 4 MB embedded flash. Wi-Fi + MQTT client + Mosquitto
+# broker + display exceed the default 1 MB factory partition.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+# Broker listener, local telemetry client (both ends) and external apps.
+CONFIG_LWIP_MAX_SOCKETS=16
