@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="460" viewBox="0 0 980 460" font-family="Segoe UI, Arial, sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+  </defs>
+  <rect width="980" height="460" fill="#ffffff"/>
+
+  <!-- ESP32-C3 -->
+  <rect x="20" y="20" width="550" height="420" rx="14" fill="#eef5ff" stroke="#1565c0" stroke-width="2"/>
+  <text x="40" y="50" font-size="20" font-weight="bold" fill="#0d47a1">ESP32-C3 SuperMini</text>
+
+  <rect x="40" y="70" width="230" height="110" rx="10" fill="#e8f5e9" stroke="#2e7d32" stroke-width="2"/>
+  <text x="155" y="96" text-anchor="middle" font-size="15" font-weight="bold">Greenhouse control</text>
+  <text x="155" y="118" text-anchor="middle" font-size="13">dht11_task · sensor_task</text>
+  <text x="155" y="138" text-anchor="middle" font-size="13">pump · light · fan</text>
+  <text x="155" y="162" text-anchor="middle" font-size="12" fill="#2e7d32">priority 5 (highest)</text>
+
+  <rect x="40" y="210" width="230" height="60" rx="10" fill="#fffde7" stroke="#f9a825" stroke-width="2"/>
+  <text x="155" y="236" text-anchor="middle" font-size="15" font-weight="bold">readings</text>
+  <text x="155" y="256" text-anchor="middle" font-size="12">readings guarded by a mutex</text>
+  <line x1="155" y1="180" x2="155" y2="208" stroke="#37474f" stroke-width="2" marker-end="url(#a)"/>
+
+  <rect x="40" y="310" width="230" height="110" rx="10" fill="#f3e5f5" stroke="#6a1b9a" stroke-width="2"/>
+  <text x="155" y="336" text-anchor="middle" font-size="15" font-weight="bold">TFT display</text>
+  <rect x="60" y="350" width="190" height="28" fill="#1b5e20"/>
+  <text x="155" y="369" text-anchor="middle" font-size="14" fill="#ffffff" font-family="Consolas, monospace">OK 192.168.1.50</text>
+  <text x="155" y="402" text-anchor="middle" font-size="12">use this IP in the app</text>
+
+  <rect x="320" y="70" width="230" height="80" rx="10" fill="#e3f2fd" stroke="#1565c0" stroke-width="2"/>
+  <text x="435" y="96" text-anchor="middle" font-size="15" font-weight="bold">mqtt_publish</text>
+  <text x="435" y="116" text-anchor="middle" font-size="12">builds the JSON every 2 s</text>
+  <text x="435" y="134" text-anchor="middle" font-size="12">(retained message)</text>
+  <path d="M270,240 H295 V110 H318" fill="none" stroke="#37474f" stroke-width="2" marker-end="url(#a)"/>
+  <text x="290" y="200" font-size="11" fill="#37474f" transform="rotate(-90 290 200)">callback</text>
+
+  <rect x="320" y="180" width="230" height="60" rx="10" fill="#e3f2fd" stroke="#1565c0" stroke-width="2"/>
+  <text x="435" y="206" text-anchor="middle" font-size="15" font-weight="bold">Local MQTT client</text>
+  <text x="435" y="226" text-anchor="middle" font-size="12">127.0.0.1:1883 · MQTT 3.1.1</text>
+  <line x1="435" y1="150" x2="435" y2="178" stroke="#37474f" stroke-width="2" marker-end="url(#a)"/>
+
+  <rect x="320" y="270" width="230" height="110" rx="10" fill="#fff3e0" stroke="#ef6c00" stroke-width="2"/>
+  <text x="435" y="298" text-anchor="middle" font-size="16" font-weight="bold">Mosquitto broker</text>
+  <text x="435" y="320" text-anchor="middle" font-size="13" font-family="Consolas, monospace">0.0.0.0:1883</text>
+  <text x="435" y="342" text-anchor="middle" font-size="12">requires user + password</text>
+  <text x="435" y="362" text-anchor="middle" font-size="12">forwards to subscribers</text>
+  <line x1="435" y1="240" x2="435" y2="268" stroke="#37474f" stroke-width="2" marker-end="url(#a)"/>
+  <path d="M320,395 H272" fill="none" stroke="#6a1b9a" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#a)"/>
+  <text x="296" y="412" text-anchor="middle" font-size="11" fill="#6a1b9a">Wi-Fi IP</text>
+
+  <!-- Router -->
+  <rect x="615" y="275" width="170" height="100" rx="12" fill="#eceff1" stroke="#455a64" stroke-width="2"/>
+  <text x="700" y="305" text-anchor="middle" font-size="16" font-weight="bold">Wi-Fi router</text>
+  <text x="700" y="327" text-anchor="middle" font-size="13">2.4 GHz</text>
+  <text x="700" y="349" text-anchor="middle" font-size="12">same local network</text>
+  <line x1="552" y1="325" x2="613" y2="325" stroke="#37474f" stroke-width="2" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="582" y="316" text-anchor="middle" font-size="11">Wi-Fi</text>
+
+  <!-- Phone -->
+  <rect x="815" y="120" width="150" height="130" rx="14" fill="#e0f7fa" stroke="#00838f" stroke-width="2"/>
+  <text x="890" y="148" text-anchor="middle" font-size="16" font-weight="bold">MQTT app</text>
+  <text x="890" y="168" text-anchor="middle" font-size="12">(phone)</text>
+  <text x="890" y="192" text-anchor="middle" font-size="12">subscribed to:</text>
+  <text x="890" y="212" text-anchor="middle" font-size="10" font-family="Consolas, monospace">greenhouse/esp32c3/</text>
+  <text x="890" y="226" text-anchor="middle" font-size="10" font-family="Consolas, monospace">telemetry</text>
+  <line x1="785" y1="300" x2="813" y2="230" stroke="#37474f" stroke-width="2" marker-end="url(#a)"/>
+
+  <!-- PC -->
+  <rect x="815" y="300" width="150" height="100" rx="14" fill="#f1f8e9" stroke="#558b2f" stroke-width="2"/>
+  <text x="890" y="326" text-anchor="middle" font-size="15" font-weight="bold">PC (optional)</text>
+  <text x="890" y="350" text-anchor="middle" font-size="12">MQTT Explorer</text>
+  <text x="890" y="370" text-anchor="middle" font-size="12">mosquitto_sub</text>
+  <line x1="787" y1="340" x2="813" y2="345" stroke="#37474f" stroke-width="2" marker-end="url(#a)"/>
+</svg>

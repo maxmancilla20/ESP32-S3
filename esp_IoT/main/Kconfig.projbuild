@@ -11,6 +11,16 @@ menu "Greenhouse Network"
         string "Wi-Fi password"
         default ""
 
+    config GREENHOUSE_WIFI_MAX_TX_POWER
+        int "Wi-Fi max TX power (0.25 dBm units)"
+        range 0 84
+        default 34
+        help
+            Passed to esp_wifi_set_max_tx_power(). 34 = 8.5 dBm, which keeps
+            ESP32-C3 SuperMini boards associated (full power causes
+            disconnect reasons 2/205). Valid limits are 8..84 (2..21 dBm);
+            0 keeps the driver default (maximum).
+
     config GREENHOUSE_MQTT_USERNAME
         string "MQTT username"
         default "greenhouse"

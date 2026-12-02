@@ -32,6 +32,7 @@ typedef void (*mqtt_server_telemetry_cb_t)(mqtt_server_telemetry_t *out);
 typedef struct {
     const char *wifi_ssid;          /* 2.4 GHz network */
     const char *wifi_password;
+    int8_t wifi_max_tx_power;       /* 0.25 dBm units (8..84); 0 = driver default */
     const char *username;           /* Required by the broker for every client */
     const char *password;
     uint16_t port;                  /* Broker TCP port, usually 1883 */
@@ -44,7 +45,7 @@ typedef struct {
 /*
  * Validates the configuration and starts a background task that connects to
  * Wi-Fi, starts SNTP, runs the local Mosquitto broker on 0.0.0.0:port and
- * publishes retained telemetry through a local MQTT 5 client. Returns without
+ * publishes retained telemetry through a local MQTT 3.1.1 client. Returns without
  * waiting for Wi-Fi. Must be called only once.
  */
 esp_err_t mqtt_server_start(const mqtt_server_config_t *config);

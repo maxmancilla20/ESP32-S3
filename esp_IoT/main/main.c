@@ -779,6 +779,7 @@ void app_main(void)
     const mqtt_server_config_t mqtt_config = {
         .wifi_ssid = CONFIG_GREENHOUSE_WIFI_SSID,
         .wifi_password = CONFIG_GREENHOUSE_WIFI_PASSWORD,
+        .wifi_max_tx_power = CONFIG_GREENHOUSE_WIFI_MAX_TX_POWER,
         .username = CONFIG_GREENHOUSE_MQTT_USERNAME,
         .password = CONFIG_GREENHOUSE_MQTT_PASSWORD,
         .port = CONFIG_GREENHOUSE_MQTT_PORT,

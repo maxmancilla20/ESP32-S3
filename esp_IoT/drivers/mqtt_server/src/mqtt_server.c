@@ -2,6 +2,10 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -21,11 +25,12 @@
 #define BROKER_TASK_STACK_BYTES 8192
 #define PUBLISH_TASK_STACK_BYTES 4096
 #define NETWORK_TASK_PRIORITY 5
-/* Below the application control tasks (5) so MQTT traffic never delays them.
- * The local client retries until the broker is listening. */
+/* Below the application control tasks (5) so MQTT traffic never delays them. */
 #define BROKER_TASK_PRIORITY 4
 #define PUBLISH_TASK_PRIORITY 4
 #define BROKER_RETRY_DELAY_MS 5000
+#define BROKER_WAIT_POLL_MS 250
+#define BROKER_WAIT_TIMEOUT_MS 15000
 #define CLIENT_RECONNECT_MS 1000
 #define PAYLOAD_SIZE 512
 #define LOCAL_CLIENT_ID "greenhouse-telemetry"
@@ -135,6 +140,15 @@ static esp_err_t wifi_start_and_wait(void)
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), TAG,
                         "Wi-Fi credentials setup failed");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Wi-Fi start failed");
+    if (server_config.wifi_max_tx_power != 0) {
+        /* ESP32-C3 SuperMini boards lose association (reason 2/205) at full
+         * TX power; a lower limit keeps the RF stage stable. */
+        esp_err_t err = esp_wifi_set_max_tx_power(server_config.wifi_max_tx_power);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Wi-Fi TX power %d (x0.25 dBm) rejected: %s",
+                     server_config.wifi_max_tx_power, esp_err_to_name(err));
+        }
+    }
     /* The ESP is a broker: modem sleep would delay incoming client packets. */
     ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG,
                         "Wi-Fi power save setup failed");
@@ -196,6 +210,32 @@ static void broker_task(void *arg)
     }
 }
 
+/* mosq_broker_run() has no "listening" notification, so probe the local port;
+ * otherwise the client's first connect races the broker startup. */
+static bool broker_wait_listening(void)
+{
+    const struct sockaddr_in address = {
+        .sin_family = AF_INET,
+        .sin_port = htons(server_config.port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+
+    for (uint32_t waited_ms = 0; waited_ms < BROKER_WAIT_TIMEOUT_MS;
+         waited_ms += BROKER_WAIT_POLL_MS) {
+        int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (sock >= 0) {
+            int result = connect(sock, (const struct sockaddr *)&address,
+                                 sizeof(address));
+            close(sock);
+            if (result == 0) {
+                return true;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(BROKER_WAIT_POLL_MS));
+    }
+    return false;
+}
+
 static void client_event_handler(void *handler_args, esp_event_base_t base,
                                  int32_t event_id, void *event_data)
 {
@@ -224,7 +264,8 @@ static esp_err_t client_start(void)
         .credentials.client_id = LOCAL_CLIENT_ID,
         .credentials.username = server_config.username,
         .credentials.authentication.password = server_config.password,
-        .session.protocol_ver = MQTT_PROTOCOL_V_5,
+        /* MQTT 5 would need CONFIG_MQTT_PROTOCOL_5; no v5 feature is used. */
+        .session.protocol_ver = MQTT_PROTOCOL_V_3_1_1,
         .network.reconnect_timeout_ms = CLIENT_RECONNECT_MS,
     };
 
@@ -311,6 +352,10 @@ static void network_task(void *arg)
         return;
     }
 
+    if (!broker_wait_listening()) {
+        ESP_LOGW(TAG, "Broker not listening after %d ms; client will retry",
+                 BROKER_WAIT_TIMEOUT_MS);
+    }
     err = client_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Telemetry client start failed: %s",
